@@ -67,6 +67,9 @@ struct RawRecord<'a> {
     is_api_error: bool,
     #[serde(rename = "isMeta")]
     is_meta: bool,
+    /// Who sent a message the harness delivered (`{"kind": "task-notification", …}`).
+    #[serde(borrow)]
+    origin: Option<&'a RawValue>,
     error: Option<String>,
     #[serde(borrow)]
     message: Option<RawMessage<'a>>,
@@ -468,6 +471,15 @@ fn parse_assistant(r: RawRecord, ts: Option<DateTime<Utc>>, out: &mut Vec<Event>
 }
 
 fn parse_user(r: RawRecord, ts: Option<DateTime<Utc>>, out: &mut Vec<Event>) {
+    // A message delivered between turns (a task's notification, the coordinator's): it wakes
+    // the agent. Messages delivered inside a turn come as `queued_command` attachments.
+    if r.is_meta
+        && r.origin.is_some_and(|o| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(o.get()).is_ok()
+        })
+    {
+        out.push(Event::Wake { ts });
+    }
     let content = r.message.as_ref().and_then(|m| m.content);
     let mut first_tool_use_id = None;
     let mut has_tool_result = false;

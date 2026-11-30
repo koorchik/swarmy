@@ -132,6 +132,7 @@ fn requests(events: &[Event]) -> Vec<&Request> {
             | Event::TurnEnd { .. }
             | Event::Compact { .. }
             | Event::Interrupted { .. }
+            | Event::Wake { .. }
             | Event::AgentLaunch { .. }
             | Event::ApiError { .. }
             | Event::CostState { .. } => None,

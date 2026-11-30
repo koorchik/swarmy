@@ -85,6 +85,12 @@ pub enum Event {
     Interrupted {
         ts: Option<DateTime<Utc>>,
     },
+    /// A message the harness delivered to an agent between its turns, which starts a new one
+    /// (Claude Code: a `user` record with `isMeta` and an `origin`: a task's notification, a
+    /// coordinator's or a peer's message). Not a prompt of the user's.
+    Wake {
+        ts: Option<DateTime<Utc>>,
+    },
     AgentLaunch {
         ts: Option<DateTime<Utc>>,
         tool_use_id: Option<String>,

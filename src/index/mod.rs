@@ -217,12 +217,15 @@ fn bump_settled(tx: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// A file as the index has it: inode, size, offset, account, last record time.
-type Known = (u64, u64, u64, Option<String>, i64, bool);
+/// A file as the index has it: inode, size, offset, account, last record time; and its agent:
+/// whether it is held as unfinished, and since when a wake-up of it waits for an answer.
+type Known = (u64, u64, u64, Option<String>, i64, bool, Option<i64>);
 
-/// `Known`'s last field: whether the file's agent is held as unfinished.
-const UNFINISHED: &str = "COALESCE((SELECT a.finished = 0 FROM agents a WHERE a.seat = files.seat
-     AND a.session_id = files.session_id AND a.agent_id = files.agent_id), 0)";
+/// `Known`'s columns, from `KNOWN_FROM`.
+const KNOWN_COLUMNS: &str = "f.ino, f.size, f.offset, f.account_uuid, f.last_ts,
+     COALESCE(a.finished = 0, 0), a.woken_at";
+const KNOWN_FROM: &str = "files f LEFT JOIN agents a
+     ON a.seat = f.seat AND a.session_id = f.session_id AND a.agent_id = f.agent_id";
 
 /// Up to this many files (the hot refresh), `plan` looks each one up by its path instead of
 /// loading the whole `files` table.
@@ -308,6 +311,8 @@ struct Work {
     /// Whether records older than `rolled_until` are skipped: what the file may repeat of the
     /// rolled-up records (`marks::Marks::of`).
     mark: marks::Mark,
+    /// A workflow agent's run ended (`source::run_ended`, looked at once per run in the plan).
+    run_ended: bool,
 }
 
 /// Records that the transcript at `path` could not be read (`unreadable_files`).
@@ -563,13 +568,14 @@ impl Index {
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
             ))
         };
         if all.len() <= KNOWN_BY_PATH {
             // The hot refresh, every second: a few dozen files, each found by its key, instead
             // of loading every file the index has ever seen.
             let mut st = self.conn.prepare_cached(&format!(
-                "SELECT ino, size, offset, account_uuid, last_ts, {UNFINISHED} FROM files WHERE path = ?1"
+                "SELECT {KNOWN_COLUMNS} FROM {KNOWN_FROM} WHERE f.path = ?1"
             ))?;
             for f in all {
                 let key = f.path.to_string_lossy().into_owned();
@@ -578,10 +584,10 @@ impl Index {
                 }
             }
         } else {
-            let mut st = self.conn.prepare(&format!(
-                "SELECT ino, size, offset, account_uuid, last_ts, {UNFINISHED}, path FROM files"
-            ))?;
-            let rows = st.query_map([], |r| Ok((r.get::<_, String>(6)?, known_row(r)?)))?;
+            let mut st = self
+                .conn
+                .prepare(&format!("SELECT {KNOWN_COLUMNS}, f.path FROM {KNOWN_FROM}"))?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(7)?, known_row(r)?)))?;
             for row in rows {
                 let (k, v) = row?;
                 known.insert(k, v);
@@ -591,6 +597,7 @@ impl Index {
         let mut work = Vec::new();
         let mut finished = Vec::new();
         let mut runs = HashMap::new();
+        let now = ms(self.now());
         let mut marks: Option<marks::Marks> = None;
         for f in all.iter() {
             let Ok(m) = std::fs::metadata(&f.path) else {
@@ -609,13 +616,13 @@ impl Index {
                 // Scheduled for a re-read from the start (`accounts`: `offset > size`), however
                 // the file changed since.
                 Some((_, ksize, koff, ..)) if *koff > *ksize => (0, None, 0, true),
-                Some((kino, ksize, .., unfinished)) if *kino == ino && *ksize == size => {
-                    if *unfinished && source::finished_late(f, &m, &mut runs) {
+                Some((kino, ksize, .., unfinished, woken)) if *kino == ino && *ksize == size => {
+                    if *unfinished && source::finished_late(f, &m, (*woken, now), &mut runs) {
                         finished.push((f.seat.clone(), f.session_id.clone(), f.agent_id.clone()));
                     }
                     continue;
                 }
-                Some((kino, _, koff, kacc, kts, _)) if *kino == ino && size >= *koff => {
+                Some((kino, _, koff, kacc, kts, ..)) if *kino == ino && size >= *koff => {
                     (*koff, kacc.clone(), *kts, false)
                 }
                 Some(_) => (0, None, 0, true),
@@ -639,6 +646,7 @@ impl Index {
                 last_ts,
                 reset,
                 mark,
+                run_ended: source::run_ended(f, &mut runs),
             });
         }
         Ok((work, finished))
@@ -682,7 +690,7 @@ impl Index {
             type Parsed<'w> = (&'w Work, std::io::Result<transcript::Chunk>, write::Side);
             fn read(w: &Work) -> Parsed<'_> {
                 let chunk = source::read_transcript_chunk(&w.file, w.start);
-                (w, chunk, write::read_side(&w.file))
+                (w, chunk, write::read_side(&w.file, w.run_ended))
             }
             let mut parsed: Vec<Parsed> = if batch.len() < 8 {
                 batch.iter().map(read).collect()

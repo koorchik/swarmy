@@ -418,6 +418,7 @@ pub fn last_message(path: &Path) -> Option<String> {
         | Event::TurnEnd { .. }
         | Event::Compact { .. }
         | Event::Interrupted { .. }
+        | Event::Wake { .. }
         | Event::AgentLaunch { .. }
         | Event::ApiError { .. }
         | Event::CostState { .. } => None,

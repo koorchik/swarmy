@@ -188,6 +188,13 @@ pub(super) fn session_files(
     list
 }
 
+/// A woken agent answers within this long, or never: Claude Code woke 2,485 agents on the
+/// machine this was measured on, 2,484 answered within four minutes (99.9% within 130 s), and
+/// none of the rest ever did (the one exception was taken up again by a new message after 1.6
+/// hours). One that has not answered by then did no more work and is finished; were it to
+/// answer later, its new lines make it unfinished again.
+const WAKE_ANSWERED_WITHIN_MS: i64 = 10 * 60 * 1000;
+
 /// Whether the agent of an unchanged transcript finished since it was read. Claude Code writes
 /// `"finished": true` into the agent's `meta.json` a moment after the agent's last transcript
 /// line, so a refresh between the two has read the whole transcript with the old meta, and the
@@ -197,22 +204,22 @@ pub(super) fn session_files(
 /// written at the spawn is), and one look at each run's record per pass (`runs`: a run's agents
 /// share it, and it can be large). An agent whose state the listing brought along (agy's
 /// conversation summaries, `inline_meta`) costs nothing more: agy marks a subagent idle or
-/// killed there, not with a transcript line.
+/// killed there, not with a transcript line. A wake-up (`woken`: when the agent was woken and has
+/// not answered since, and `now`) that is not answered in time finishes it too.
 pub(super) fn finished_late(
     f: &TranscriptFile,
     transcript: &std::fs::Metadata,
+    (woken, now): (Option<i64>, i64),
     runs: &mut HashMap<PathBuf, bool>,
 ) -> bool {
+    if woken.is_some_and(|t| now - t >= WAKE_ANSWERED_WITHIN_MS) {
+        return true;
+    }
     if let Some(meta) = &f.inline_meta {
         return meta.ended();
     }
-    if let Some(record) = files::run_record(f) {
-        let ended = *runs
-            .entry(record)
-            .or_insert_with_key(|r| files::run_ended(r));
-        if ended {
-            return true;
-        }
+    if run_ended(f, runs) {
+        return true;
     }
     let Some(path) = f.meta_path() else {
         return false;
@@ -226,4 +233,14 @@ pub(super) fn finished_late(
         (Err(_), Ok(_) | Err(_)) | (Ok(_), Err(_)) => false,
     };
     newer && files::read_meta(&path).is_some_and(|m| m.ended())
+}
+
+/// Whether the workflow run of `f`'s agent ended (`files::run_ended`), its record read once per
+/// pass (`runs`): a run's agents share it, and it can be a few hundred KB.
+pub(super) fn run_ended(f: &TranscriptFile, runs: &mut HashMap<PathBuf, bool>) -> bool {
+    files::run_record(f).is_some_and(|record| {
+        *runs
+            .entry(record)
+            .or_insert_with_key(|r| files::run_ended(r))
+    })
 }
