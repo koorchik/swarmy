@@ -3,6 +3,21 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
+## v0.2.11
+
+Finished agents no longer show as stalled.
+
+- Fixed: a subagent that had finished could show as stalled in SWARM and ATTENTION from 20
+  minutes after its last line until it was hidden a day later. Claude Code often marks an
+  agent's meta finished a moment after the transcript's last line, never marks workflow agents
+  (their run's record says it), and marks a stopped agent (Esc, `TaskStop`) only with the
+  interruption in its transcript or `stoppedByUser` in its meta. Each of these now finishes the
+  agent (#17, by @blackms; #20).
+- Fixed: a subagent woken by a message between its turns (a task's notification, the
+  coordinator's) that it never answers is finished after 10 minutes; one that answers stays at
+  work. An Antigravity subagent that goes idle or is killed without a new transcript line is
+  finished too.
+
 ## v0.2.10
 
 More ways to install.
