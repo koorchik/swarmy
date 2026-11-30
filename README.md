@@ -123,49 +123,53 @@ kitty, WezTerm, iTerm2 and Warp panes; herdr's own panes are not among them yet.
 
 ### 1. Install
 
-**Linux and macOS**, one line:
+Pick your system; the first line is the one we recommend. Every way installs the same release.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/koorchik/swarmy/main/install.sh | sh
-```
+**macOS** (Apple silicon and Intel, signed and notarized)
 
-It downloads the release binary for your machine, checks its SHA-256 and puts it in
-`~/.local/bin`. No sudo, nothing else is changed ([the script](install.sh)).
+| Way | Install | Update |
+|---|---|---|
+| **Homebrew** (recommended) | `brew install koorchik/tap/swarmy` | `brew upgrade swarmy`, or with everything on `brew upgrade` |
+| Install script | `curl -fsSL https://raw.githubusercontent.com/koorchik/swarmy/main/install.sh \| sh` | run the same line again |
+| cargo binstall | `cargo binstall swarmy` | `cargo binstall swarmy` again |
+| cargo, from source | `cargo install --locked swarmy` | the same command again |
+| Nix | `nix profile install github:koorchik/swarmy` | `nix profile upgrade swarmy` |
+| mise | `mise use -g github:koorchik/swarmy` | `mise upgrade`, with your other tools |
 
-**Or with your package manager:**
+**Linux** (any distribution, x86_64 and ARM, Raspberry Pi included)
 
-| Where | Command |
-|---|---|
-| Homebrew (macOS, Linux) | `brew install koorchik/tap/swarmy` |
-| Cargo, prebuilt binary | `cargo binstall swarmy` |
-| Cargo, build from source | `cargo install --locked swarmy` |
-| Nix | `nix profile install github:koorchik/swarmy` |
-| mise | `mise use -g github:koorchik/swarmy` |
-| Debian, Ubuntu, Raspberry Pi OS | the `.deb` from [Releases], then `sudo apt install ./swarmy_*.deb` |
-| Fedora, RHEL, openSUSE | the `.rpm` from [Releases], then `sudo dnf install ./swarmy-*.rpm` |
-| Windows | the `.zip` from [Releases]: put `swarmy.exe` on your `PATH` |
+| Way | Install | Update |
+|---|---|---|
+| **Install script** (recommended) | `curl -fsSL https://raw.githubusercontent.com/koorchik/swarmy/main/install.sh \| sh` | run the same line again |
+| Homebrew | `brew install koorchik/tap/swarmy` | `brew upgrade swarmy`, or with everything on `brew upgrade` |
+| Debian, Ubuntu, Raspberry Pi OS | the `.deb` from [Releases], then `sudo apt install ./swarmy_*.deb` | the new `.deb`, installed the same way |
+| Fedora, RHEL, openSUSE | the `.rpm` from [Releases], then `sudo dnf install ./swarmy-*.rpm` | the new `.rpm`, installed the same way |
+| cargo binstall | `cargo binstall swarmy` | `cargo binstall swarmy` again |
+| cargo, from source | `cargo install --locked swarmy` | the same command again |
+| Nix | `nix profile install github:koorchik/swarmy` | `nix profile upgrade swarmy` |
+| mise | `mise use -g github:koorchik/swarmy` | `mise upgrade`, with your other tools |
+
+**Windows** (x86_64)
+
+| Way | Install | Update |
+|---|---|---|
+| **Zip** (recommended) | the `.zip` from [Releases]: put `swarmy.exe` on your `PATH` | replace `swarmy.exe` with the one from the new `.zip` |
+| cargo binstall | `cargo binstall swarmy` | `cargo binstall swarmy` again |
+| cargo, from source | `cargo install --locked swarmy` | the same command again |
 
 [Releases]: https://github.com/koorchik/swarmy/releases/latest
 
-**Updates.** swarmy never checks for new versions itself (it makes no network calls). To hear
-about a release, use *Watch → Custom → Releases* on GitHub. Then update the way you installed:
+The install script downloads the release binary for your machine, checks its SHA-256 and puts it
+in `~/.local/bin`; no sudo, nothing else is changed ([the script](install.sh)). Nix builds from
+`main`, so it can be ahead of the latest release; mise learns of a release up to a day late;
+[cargo-update] updates every cargo-installed crate at once.
 
-| Installed with | Update | Done for you? |
-|---|---|---|
-| `install.sh` | run the same `curl … \| sh` line again | no |
-| Homebrew | `brew upgrade swarmy` | yes, with your other formulae on `brew upgrade` |
-| `cargo binstall` | `cargo binstall swarmy` | no ([cargo-update] does every crate at once) |
-| `cargo install` | `cargo install --locked swarmy` (builds again) | no ([cargo-update] does every crate at once) |
-| Nix | `nix profile upgrade swarmy` (follows `main`, not only releases) | with `nix profile upgrade --all` |
-| mise | `mise upgrade github:koorchik/swarmy` (mise learns of a release up to a day late) | yes, with your other tools on `mise upgrade` |
-| `.deb`, `.rpm` | download the new package from [Releases], install it the same way | no |
-| Windows | replace `swarmy.exe` with the one from the new `.zip` | no |
+**Updates are yours to start**: swarmy never checks for new versions (it makes no network calls).
+To hear about a release, use *Watch → Custom → Releases* on GitHub. A dashboard that is open keeps
+running the old version: quit it (`q`) and start `swarmy` again. The status line needs nothing,
+Claude Code starts it anew after each response. The index, the vault and the config carry over.
 
 [cargo-update]: https://github.com/nabijaczleweli/cargo-update
-
-A dashboard that is already open keeps running the old version: quit it (`q`) and start `swarmy`
-again. The status line needs nothing: Claude Code starts it anew after each response. The index,
-the vault and the config carry over to the new version.
 
 <details>
 <summary>Download by hand, Raspberry Pi and other targets</summary>
