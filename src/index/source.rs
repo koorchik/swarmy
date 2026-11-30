@@ -195,12 +195,17 @@ pub(super) fn session_files(
 /// when the run ends (`files::run_ended`). Cheap enough for every pass: a `stat` of the meta per
 /// unfinished agent, which is read only when it is not older than the transcript (the one
 /// written at the spawn is), and one look at each run's record per pass (`runs`: a run's agents
-/// share it, and it can be large).
+/// share it, and it can be large). An agent whose state the listing brought along (agy's
+/// conversation summaries, `inline_meta`) costs nothing more: agy marks a subagent idle or
+/// killed there, not with a transcript line.
 pub(super) fn finished_late(
     f: &TranscriptFile,
     transcript: &std::fs::Metadata,
     runs: &mut HashMap<PathBuf, bool>,
 ) -> bool {
+    if let Some(meta) = &f.inline_meta {
+        return meta.ended();
+    }
     if let Some(record) = files::run_record(f) {
         let ended = *runs
             .entry(record)
