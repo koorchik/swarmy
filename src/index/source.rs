@@ -96,16 +96,19 @@ pub(super) fn recent_files(
                 }
                 Harness::Claude => {}
             }
+            // `files.kind` holds the tag only: a workflow agent's run is its dir, as listed.
+            let kind = match kind.as_str() {
+                "main" => FileKind::Main,
+                "subagent" => FileKind::Subagent,
+                // "workflow", the only other tag the column's CHECK allows.
+                _workflow => FileKind::Workflow(files::workflow_run_of(&path)),
+            };
             out.push(TranscriptFile {
                 path,
                 seat: seat_id,
                 session_id,
                 agent_id,
-                kind: match kind.as_str() {
-                    "main" => FileKind::Main,
-                    "subagent" => FileKind::Subagent,
-                    other => FileKind::Workflow(other.to_string()),
-                },
+                kind,
                 harness: Harness::Claude,
                 default_cwd: None,
                 session_title: None,
@@ -183,4 +186,39 @@ pub(super) fn session_files(
         .collect();
     cache.insert(key, (stamped, list.clone()));
     list
+}
+
+/// Whether the agent of an unchanged transcript finished since it was read. Claude Code writes
+/// `"finished": true` into the agent's `meta.json` a moment after the agent's last transcript
+/// line, so a refresh between the two has read the whole transcript with the old meta, and the
+/// transcript never changes again; a workflow agent is finished by its run's record, written
+/// when the run ends (`files::run_ended`). Cheap enough for every pass: a `stat` of the meta per
+/// unfinished agent, which is read only when it is not older than the transcript (the one
+/// written at the spawn is), and one look at each run's record per pass (`runs`: a run's agents
+/// share it, and it can be large).
+pub(super) fn finished_late(
+    f: &TranscriptFile,
+    transcript: &std::fs::Metadata,
+    runs: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    if let Some(record) = files::run_record(f) {
+        let ended = *runs
+            .entry(record)
+            .or_insert_with_key(|r| files::run_ended(r));
+        if ended {
+            return true;
+        }
+    }
+    let Some(path) = f.meta_path() else {
+        return false;
+    };
+    // No meta, or no times on this file system: nothing says it finished.
+    let newer = match (
+        std::fs::metadata(&path).and_then(|m| m.modified()),
+        transcript.modified(),
+    ) {
+        (Ok(meta), Ok(transcript)) => meta >= transcript,
+        (Err(_), Ok(_) | Err(_)) | (Ok(_), Err(_)) => false,
+    };
+    newer && files::read_meta(&path).is_some_and(|m| m.ended())
 }

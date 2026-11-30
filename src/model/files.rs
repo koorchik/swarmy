@@ -68,4 +68,14 @@ pub struct AgentMeta {
     pub effort: Option<String>,
     pub picked_effort_model: Option<String>,
     pub finished: bool,
+    /// Claude Code (2.1.314 on) stopped the agent at the user's or its parent's word; not
+    /// always with `finished`.
+    pub stopped_by_user: bool,
+}
+
+impl AgentMeta {
+    /// Whether the agent's work is over: it finished, or it was stopped.
+    pub fn ended(&self) -> bool {
+        self.finished || self.stopped_by_user
+    }
 }

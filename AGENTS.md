@@ -174,6 +174,15 @@ logins. Users run it in a spare terminal, mostly on laptops.
   account (`accountUuid`, `organizationUuid` in `claudeAiOauth`, `LoginMeta::account`), which
   confirms the seat without a newer profile. Signing out leaves the object with empty tokens: no
   login.
+- When an agent's work is over (verified on 2.1.332): a subagent's `agent-<id>.meta.json` gets
+  `"finished": true`, often a moment after the transcript's last line, so `plan` also looks at
+  the meta of unfinished agents whose transcript did not change (`source::finished_late`: a
+  `stat`, a read only when the meta is not older than the transcript). A workflow agent's meta is
+  never marked: the run's record `<session>/workflows/<run>.json` (`status` `completed`,
+  `failed`, `killed`), written once when the run ends, finishes its agents. An agent stopped
+  (Esc, the parent's `TaskStop`) gets no `finished`: its transcript ends with
+  `[Request interrupted by user…]` (`Event::Interrupted`; the last thing the agent did decides,
+  `write::stopped`), and from 2.1.314 its meta may say `"stoppedByUser": true`.
 - `sessions/<pid>.json` holds live status (`busy`/`idle`/`waiting` + `waitingFor`), tmux pane and
   `procStart` (check it against `/proc/<pid>/stat` to ignore reused pids). Other terminals and
   multiplexers (Zellij, kitty, WezTerm, iTerm2, Warp) are not recorded there: `claude::proc_env` reads

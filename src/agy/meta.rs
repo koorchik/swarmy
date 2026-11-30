@@ -321,6 +321,7 @@ pub fn transcript_file(
             effort: None,
             picked_effort_model: None,
             finished,
+            stopped_by_user: false,
         })
     };
     Some(TranscriptFile {
