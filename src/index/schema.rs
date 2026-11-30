@@ -306,6 +306,7 @@ CREATE TABLE IF NOT EXISTS agents (
   finished INTEGER NOT NULL DEFAULT 0 CHECK (finished IN (0, 1)),
   first_ts INTEGER,
   last_ts INTEGER,
+  woken_at INTEGER,
   PRIMARY KEY (seat, session_id, agent_id)
 );
 
@@ -491,6 +492,10 @@ pub fn migrate(conn: &Connection) -> anyhow::Result<bool> {
     if stashed {
         restore_unrereadable(&tx)?;
     }
+    if rebuild {
+        // Dimension tables outlive a rebuild in the shape they had: steps that reshape them.
+        add_wake_times(&tx)?;
+    }
     let done: usize = if rebuild {
         CACHE_STEPS.len()
     } else {
@@ -626,7 +631,12 @@ fn restore_unrereadable(tx: &Connection) -> anyhow::Result<()> {
 /// tables already have the latest shape. Steps only ever get appended. A step that reshapes a
 /// dimension table must also run after a rebuild (dimension tables are kept by it).
 type CacheStep = fn(&Connection) -> anyhow::Result<()>;
-const CACHE_STEPS: &[CacheStep] = &[add_cost_parts, add_natural_keys, add_record_ids];
+const CACHE_STEPS: &[CacheStep] = &[
+    add_cost_parts,
+    add_natural_keys,
+    add_record_ids,
+    add_wake_times,
+];
 
 fn columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
     conn.prepare("SELECT name FROM pragma_table_info(?1)")?
@@ -680,6 +690,15 @@ fn add_record_ids(conn: &Connection) -> anyhow::Result<()> {
         if !columns(conn, t)?.iter().any(|c| c == "record_id") {
             conn.execute_batch(&format!("ALTER TABLE {t} ADD COLUMN record_id TEXT;"))?;
         }
+    }
+    Ok(())
+}
+
+/// Step 4: when an unfinished agent was woken and has not answered since (`agents.woken_at`,
+/// `write::Ending::Woken`). A dimension table: a rebuild keeps it, so this runs after one too.
+fn add_wake_times(conn: &Connection) -> anyhow::Result<()> {
+    if !columns(conn, "agents")?.iter().any(|c| c == "woken_at") {
+        conn.execute_batch("ALTER TABLE agents ADD COLUMN woken_at INTEGER;")?;
     }
     Ok(())
 }
@@ -1243,6 +1262,36 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM prompts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// Step 4 reshapes a dimension table: an index from before it gets `agents.woken_at` in
+    /// place, its agents kept, and so does one whose cache is rebuilt (agents outlive that).
+    #[test]
+    fn wake_times_are_added_in_place_and_after_a_rebuild() {
+        for (version, step) in [(CACHE_VERSION.to_string(), "3"), ("6".to_string(), "3")] {
+            let c = Connection::open_in_memory().unwrap();
+            migrate(&c).unwrap();
+            c.execute_batch(
+                "ALTER TABLE agents DROP COLUMN woken_at;
+                 INSERT INTO agents(seat, session_id, agent_id, kind) VALUES ('w', 's1', 'a', 'subagent');",
+            )
+            .unwrap();
+            set_meta(&c, "schema_version", &version).unwrap();
+            set_meta(&c, "cache_step", step).unwrap();
+            let rebuilt = migrate(&c).unwrap();
+            assert_eq!(rebuilt, version != CACHE_VERSION, "{version}");
+            assert!(
+                columns(&c, "agents")
+                    .unwrap()
+                    .iter()
+                    .any(|x| x == "woken_at"),
+                "{version}"
+            );
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "{version}");
+        }
     }
 
     /// Review B-M11: an older swarmy refuses a newer cache (it used to drop and re-read it, and

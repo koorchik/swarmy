@@ -1665,6 +1665,175 @@ mod tests {
         assert_eq!(finished(&idx), ["early|1", "late|1"]);
     }
 
+    /// A message Claude Code delivers to a subagent between its turns: a task's notification
+    /// (`isMeta`, with an `origin`), then the context of the turn it starts.
+    fn wake(ts: &str) -> Vec<String> {
+        vec![
+            serde_json::json!({"type": "user", "isMeta": true, "timestamp": ts,
+                "origin": {"kind": "task-notification", "producer": "session-task"},
+                "message": {"role": "user", "content": "[SYSTEM NOTIFICATION - NOT USER INPUT]\nAn automated background-task event.\n\n<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>"}})
+            .to_string(),
+            serde_json::json!({"type": "attachment", "timestamp": ts,
+                "attachment": {"type": "instructions", "files": []}})
+            .to_string(),
+            serde_json::json!({"type": "attachment", "timestamp": ts,
+                "attachment": {"type": "date", "date": "2026-11-10"}})
+            .to_string(),
+        ]
+    }
+
+    /// Claude Code wakes a subagent that ended its turn when a task it started ends: the meta
+    /// loses `finished`, the notification is written, and the answer follows within seconds
+    /// (at most four minutes in 2,484 woken agents). Some are never answered: they did no more
+    /// work and are finished once the wake-up is ten minutes old (`WAKE_ANSWERED_WITHIN`). One
+    /// that answered, or one silent in the middle of its turn, is not.
+    #[test]
+    fn a_wake_up_that_is_never_answered_finishes_the_agent() {
+        let w = World::new(&["work"]);
+        let (m, cwd) = ("claude-opus-4-8", "/w/shop");
+        w.append(
+            "work",
+            "s1",
+            &[assistant(
+                "r1",
+                "2026-11-10T10:00:00Z",
+                m,
+                cwd,
+                (100, 1),
+                &[],
+            )],
+        );
+        let meta = |agent: &str| w.subagent("work", "s1", agent).with_extension("meta.json");
+        let add = |agent: &str, lines: &[String]| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(w.subagent("work", "s1", agent))
+                .unwrap();
+            for l in lines {
+                writeln!(f, "{l}").unwrap();
+            }
+        };
+        let response = |agent: &str, n: u32, ts: &str, tools: &[&str]| {
+            assistant(&format!("{agent}-r{n}"), ts, m, cwd, (100, 1), tools)
+        };
+        for agent in ["parked", "answers", "busy"] {
+            std::fs::write(meta(agent), r#"{"agentType":"reviewer"}"#).unwrap();
+        }
+        // Two agents end their turn and are marked finished; one runs a tool and goes silent.
+        add(
+            "parked",
+            &[response("parked", 1, "2026-11-10T10:01:00Z", &[])],
+        );
+        add(
+            "answers",
+            &[response("answers", 1, "2026-11-10T10:01:00Z", &[])],
+        );
+        add(
+            "busy",
+            &[response("busy", 1, "2026-11-10T10:01:00Z", &["t1"])],
+        );
+        for agent in ["parked", "answers"] {
+            std::fs::write(meta(agent), r#"{"agentType":"reviewer","finished":true}"#).unwrap();
+        }
+        let mut idx = w.index("i.sqlite");
+        let prices = PriceBook::builtin();
+        let finished = |idx: &Index| {
+            dump(
+                idx,
+                "SELECT agent_id, finished FROM agents WHERE agent_id != '' ORDER BY 1",
+            )
+        };
+        let pass = |idx: &mut Index, now: &str| {
+            idx.set_now(at(now));
+            w.refresh(idx, &[], &prices);
+        };
+        pass(&mut idx, "2026-11-10T10:02:00Z");
+        assert_eq!(finished(&idx), ["answers|1", "busy|0", "parked|1"]);
+
+        // Both finished agents are woken.
+        for agent in ["parked", "answers"] {
+            std::fs::write(meta(agent), r#"{"agentType":"reviewer"}"#).unwrap();
+            add(agent, &wake("2026-11-10T10:30:00Z"));
+        }
+        pass(&mut idx, "2026-11-10T10:30:01Z");
+        assert_eq!(finished(&idx), ["answers|0", "busy|0", "parked|0"]);
+        // One answers; the other never does. Within the grace both are at work.
+        add(
+            "answers",
+            &[response("answers", 2, "2026-11-10T10:30:06Z", &[])],
+        );
+        pass(&mut idx, "2026-11-10T10:35:00Z");
+        assert_eq!(finished(&idx), ["answers|0", "busy|0", "parked|0"]);
+        let before = counted(&idx);
+        // Past it, only the one that never answered is finished; nothing is read again.
+        pass(&mut idx, "2026-11-10T10:40:01Z");
+        assert_eq!(finished(&idx), ["answers|0", "busy|0", "parked|1"]);
+        assert_eq!(counted(&idx), before);
+        // A record that is no work after the wake-up changes nothing.
+        add(
+            "parked",
+            &[r#"{"type":"agent-color","agentColor":"blue"}"#.to_string()],
+        );
+        pass(&mut idx, "2026-11-10T10:41:00Z");
+        assert_eq!(finished(&idx), ["answers|0", "busy|0", "parked|1"]);
+        // Woken again and answering, it works again.
+        add("parked", &wake("2026-11-10T11:00:00Z"));
+        add(
+            "parked",
+            &[response("parked", 2, "2026-11-10T11:00:05Z", &[])],
+        );
+        pass(&mut idx, "2026-11-10T11:30:00Z");
+        assert_eq!(finished(&idx), ["answers|0", "busy|0", "parked|0"]);
+    }
+
+    /// An index that reads a parked agent's transcript whole (a new index, a rebuild) finishes
+    /// it by the next pass, as the dashboard's did.
+    #[test]
+    fn a_wake_up_read_with_the_whole_transcript_is_judged_the_same() {
+        let w = World::new(&["work"]);
+        let (m, cwd) = ("claude-opus-4-8", "/w/shop");
+        w.append(
+            "work",
+            "s1",
+            &[assistant(
+                "r1",
+                "2026-11-10T10:00:00Z",
+                m,
+                cwd,
+                (100, 1),
+                &[],
+            )],
+        );
+        std::fs::write(
+            w.subagent("work", "s1", "a").with_extension("meta.json"),
+            r#"{"agentType":"reviewer"}"#,
+        )
+        .unwrap();
+        let mut lines = vec![assistant(
+            "a-r1",
+            "2026-11-10T10:01:00Z",
+            m,
+            cwd,
+            (100, 1),
+            &[],
+        )];
+        lines.extend(wake("2026-11-10T10:30:00Z"));
+        w.write_subagent("work", "s1", "a", &lines);
+        let mut idx = w.index("i.sqlite");
+        let prices = PriceBook::builtin();
+        let finished = |idx: &Index| dump(idx, "SELECT finished FROM agents WHERE agent_id = 'a'");
+        idx.set_now(at("2026-11-10T10:31:00Z"));
+        w.refresh(&mut idx, &[], &prices);
+        w.refresh(&mut idx, &[], &prices);
+        assert_eq!(finished(&idx), ["0"]);
+        idx.set_now(at("2026-11-12T09:00:00Z"));
+        w.refresh(&mut idx, &[], &prices);
+        assert_eq!(finished(&idx), ["1"]);
+        // The wake-up is no prompt of the user's.
+        assert_eq!(dump(&idx, "SELECT COUNT(*) FROM prompts"), ["0"]);
+    }
+
     /// A full refresh of a real seat plans thousands of files and loads the whole `files` table
     /// at once instead of looking each file up (`KNOWN_BY_PATH`): a late meta finishes its agent
     /// there too.

@@ -98,19 +98,29 @@ fn takes_over(span: Span, session: &str, held: &Held) -> bool {
     }
 }
 
-/// What a read says of how the agent's work ended, by the last thing the agent did in it:
-/// `Some(true)` when that was being stopped (`Event::Interrupted`), `Some(false)` when it worked
-/// after the stop or without one, `None` when the read holds no work (an owner, a title, a
-/// turn's end, a cost total): what the index holds then stands.
-fn stopped(events: &[Event]) -> Option<bool> {
+/// Where a read leaves the agent's work, by the last thing the agent did in it (`ending`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ending {
+    /// It was stopped (`Event::Interrupted`).
+    Stopped,
+    /// It was woken (`Event::Wake`, at this time if the record says) and has not answered yet.
+    Woken(Option<i64>),
+    /// It worked after a stop or a wake-up, or without one.
+    Working,
+}
+
+/// Where a read leaves the agent's work; `None` when the read holds no work (an owner, a title,
+/// a turn's end, a cost total): what the index holds then stands.
+fn ending(events: &[Event]) -> Option<Ending> {
     events.iter().rev().find_map(|e| match e {
-        Event::Interrupted { .. } => Some(true),
+        Event::Interrupted { .. } => Some(Ending::Stopped),
+        Event::Wake { ts } => Some(Ending::Woken(ts.map(ms))),
         Event::Request(_)
         | Event::ToolResult { .. }
         | Event::Prompt { .. }
         | Event::AgentLaunch { .. }
         | Event::ApiError { .. }
-        | Event::Compact { .. } => Some(false),
+        | Event::Compact { .. } => Some(Ending::Working),
         Event::Owner { .. }
         | Event::Title { .. }
         | Event::TurnEnd { .. }
@@ -146,7 +156,8 @@ pub(super) struct Side {
     meta: files::AgentMeta,
 }
 
-pub(super) fn read_side(f: &crate::model::files::TranscriptFile) -> Side {
+/// `run_ended`: the run of a workflow agent ended (its record, `source::run_ended`).
+pub(super) fn read_side(f: &crate::model::files::TranscriptFile, run_ended: bool) -> Side {
     let title = (f.kind == FileKind::Main)
         .then(|| f.path.parent().map(|p| p.join(&f.session_id)))
         .flatten()
@@ -159,7 +170,7 @@ pub(super) fn read_side(f: &crate::model::files::TranscriptFile) -> Side {
             .unwrap_or_default(),
     };
     // A workflow agent's meta never says so: its run's record does.
-    meta.finished |= files::run_record(f).is_some_and(|r| files::run_ended(&r));
+    meta.finished |= run_ended;
     Side { title, meta }
 }
 
@@ -276,7 +287,7 @@ pub(super) fn write_file(
     let mut count_tools = tx.prepare_cached(
         "UPDATE requests SET tools = (SELECT COUNT(*) FROM tool_calls WHERE msg_id = ?1) WHERE msg_id = ?1",
     )?;
-    let stopped = stopped(&chunk.events);
+    let ending = ending(&chunk.events);
     for ev in chunk.events {
         match ev {
             Event::Owner { account: owner_id } => {
@@ -447,7 +458,7 @@ pub(super) fn write_file(
                     tx.prepare_cached("INSERT INTO compact_events(seat, session_id, ts) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING")?.execute(params![f.seat, f.session_id, t])?;
                 }
             }
-            Event::AgentLaunch { .. } | Event::Interrupted { .. } => {}
+            Event::AgentLaunch { .. } | Event::Interrupted { .. } | Event::Wake { .. } => {}
             Event::CostState { total_usd, models } => {
                 // Cumulative per process; a resumed session starts a new count, so keep the largest.
                 // A map that cannot be written is an error, never an empty text in the column
@@ -518,14 +529,15 @@ pub(super) fn write_file(
         FileKind::Main | FileKind::Subagent => None,
     };
     tx.prepare_cached("INSERT INTO agents(seat, session_id, agent_id, kind, workflow_run, agent_type, description, tool_use_id, parent_agent_id, depth,
-                            requested_model, effort, finished, first_ts, last_ts)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                            requested_model, effort, finished, first_ts, last_ts, woken_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?17)
          ON CONFLICT(seat, session_id, agent_id) DO UPDATE SET
            agent_type = COALESCE(excluded.agent_type, agent_type), description = COALESCE(excluded.description, description),
            tool_use_id = COALESCE(excluded.tool_use_id, tool_use_id), parent_agent_id = COALESCE(excluded.parent_agent_id, parent_agent_id),
            depth = COALESCE(excluded.depth, depth), requested_model = COALESCE(excluded.requested_model, requested_model),
            effort = COALESCE(excluded.effort, effort),
            finished = CASE WHEN ?16 THEN MAX(finished, excluded.finished) ELSE excluded.finished END,
+           woken_at = CASE WHEN ?16 THEN woken_at ELSE excluded.woken_at END,
            first_ts = MIN(COALESCE(first_ts, excluded.first_ts), COALESCE(excluded.first_ts, first_ts)),
            last_ts = MAX(COALESCE(last_ts, excluded.last_ts), COALESCE(excluded.last_ts, last_ts))")?.execute(params![
             f.seat,
@@ -540,10 +552,15 @@ pub(super) fn write_file(
             meta.spawn_depth.map(|d| d as i64).or(if main { Some(0) } else { None }),
             meta.model,
             meta.effort,
-            (meta.ended() || main || stopped == Some(true)) as i64,
+            (meta.ended() || main || ending == Some(Ending::Stopped)) as i64,
             agg.first_ts,
             agg.last_ts,
-            stopped.is_none(),
+            ending.is_none(),
+            // A main thread is never unfinished: its wake-ups need no answer here.
+            match ending {
+                Some(Ending::Woken(t)) if !main => Some(t.unwrap_or(last_ts)),
+                Some(Ending::Woken(_) | Ending::Stopped | Ending::Working) | None => None,
+            },
         ])?;
     tx.prepare_cached("INSERT INTO files(path, seat, session_id, agent_id, kind, ino, size, mtime, offset, last_ts, account_uuid)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)

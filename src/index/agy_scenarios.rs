@@ -385,4 +385,89 @@ mod tests {
         assert_eq!(agy_tot_before.requests, agy_tot_after.requests);
         assert_eq!(agy_tot_before.unpriced, agy_tot_after.unpriced);
     }
+
+    /// An Antigravity subagent's state lives in `conversation_summaries.db`, not in its
+    /// transcript: one read while running that goes idle (or is killed) without another line
+    /// is finished by the next refresh, hot or full, from what the listing read anyway.
+    #[test]
+    fn an_agy_subagent_that_goes_idle_without_a_new_line_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy_dir = dir.path().join("agy-main");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let agy = Seat::agy("agy", agy_dir.clone());
+        let running = "CASCADE_RUN_STATUS_RUNNING";
+        let idle = "CASCADE_RUN_STATUS_IDLE";
+        let uri = r#"["file:///w/shop"]"#;
+        write_summaries_db(
+            &agy_dir,
+            &[
+                ("c-root", "Task", uri, running, "", 0, ""),
+                ("c-idle", "Check", uri, running, "c-root", 1, "research"),
+                ("c-kill", "Probe", uri, running, "c-root", 1, "research"),
+                ("c-busy", "Build", uri, running, "c-root", 1, "research"),
+            ],
+        );
+        let transcript = |cid: &str| {
+            agy_dir
+                .join("brain")
+                .join(cid)
+                .join(".system_generated/logs/transcript.jsonl")
+        };
+        write_lines(
+            &transcript("c-root"),
+            &[agy_user(0, "2026-10-01T10:05:00Z", "Do the task")],
+        );
+        for cid in ["c-idle", "c-kill", "c-busy"] {
+            write_lines(
+                &transcript(cid),
+                &[agy_planner(
+                    0,
+                    "2026-10-01T10:06:00Z",
+                    "gemini-2.5-pro",
+                    1000,
+                    0,
+                    100,
+                    &[],
+                )],
+            );
+        }
+        let seats = vec![agy];
+        let mut idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
+        let mut res = Resolver::new(Vec::new());
+        let prices = PriceBook::builtin();
+        idx.refresh(&seats, &[], &mut res, &prices, &mut |_| {})
+            .unwrap();
+        let finished = |idx: &Index| {
+            crate::index::scenarios::dump(
+                idx,
+                "SELECT agent_id, finished FROM agents WHERE agent_id != '' ORDER BY 1",
+            )
+        };
+        assert_eq!(finished(&idx), ["c-busy|0", "c-idle|0", "c-kill|0"]);
+        let set = |sql: &str| {
+            Connection::open(agy_dir.join("conversation_summaries.db"))
+                .unwrap()
+                .execute(sql, [])
+                .unwrap();
+        };
+
+        // agy marks one idle and kills another; no transcript gets a line. The dashboard's hot
+        // refresh of the running session finishes both.
+        set(&format!(
+            "UPDATE conversation_summaries SET status = '{idle}' WHERE conversation_id = 'c-idle'"
+        ));
+        set("UPDATE conversation_summaries SET killed = 1 WHERE conversation_id = 'c-kill'");
+        let live = [(seats[0].id.clone(), "c-root".to_string())];
+        idx.refresh_hot(&seats, &live, &[], &mut res, &prices)
+            .unwrap();
+        assert_eq!(finished(&idx), ["c-busy|0", "c-idle|1", "c-kill|1"]);
+
+        // A full refresh does the same for the last one.
+        set(&format!(
+            "UPDATE conversation_summaries SET status = '{idle}' WHERE conversation_id = 'c-busy'"
+        ));
+        idx.refresh(&seats, &[], &mut res, &prices, &mut |_| {})
+            .unwrap();
+        assert_eq!(finished(&idx), ["c-busy|1", "c-idle|1", "c-kill|1"]);
+    }
 }

@@ -182,7 +182,14 @@ logins. Users run it in a spare terminal, mostly on laptops.
   `failed`, `killed`), written once when the run ends, finishes its agents. An agent stopped
   (Esc, the parent's `TaskStop`) gets no `finished`: its transcript ends with
   `[Request interrupted by user…]` (`Event::Interrupted`; the last thing the agent did decides,
-  `write::stopped`), and from 2.1.314 its meta may say `"stoppedByUser": true`.
+  `write::ending`), and from 2.1.314 its meta may say `"stoppedByUser": true`.
+- A message for a subagent between its turns (a task's notification, the coordinator's or a
+  peer's) is a `user` record with `isMeta` and an `origin` (`{kind: "task-notification", …}`),
+  followed by the new turn's context as attachments; inside a turn it comes as a
+  `queued_command` attachment instead. It wakes a finished agent: the meta loses `finished`
+  within a second and the answer follows within seconds (`Event::Wake`). Some are never
+  answered; a wake-up still unanswered after `WAKE_ANSWERED_WITHIN_MS` (10 minutes,
+  `agents.woken_at`) finishes the agent.
 - `sessions/<pid>.json` holds live status (`busy`/`idle`/`waiting` + `waitingFor`), tmux pane and
   `procStart` (check it against `/proc/<pid>/stat` to ignore reused pids). Other terminals and
   multiplexers (Zellij, kitty, WezTerm, iTerm2, Warp) are not recorded there: `claude::proc_env` reads
@@ -235,7 +242,8 @@ logins. Users run it in a spare terminal, mostly on laptops.
   `<synthetic>` records (tools kept, no request).
 - Titles, workspaces, run status and subagent parents in `conversation_summaries.db` (read-only,
   whole table, cached by the stamp of the db, its WAL and `cache/conversation_metadata.json`, the
-  fallback without status or parents).
+  fallback without status or parents). A subagent goes idle or is killed there, with no
+  transcript line: the late check takes it from the listing (`inline_meta`).
 - A running agy holds `FLOCK WRITE` on `presence/<cid>.lock`; stale lock files stay behind.
 - The login is the whole `antigravity-oauth-token` (`token.refresh_token`, `token.expiry`,
   `auth_method`, `id_token_email`); agy skips saving a refreshed token when the file changed
