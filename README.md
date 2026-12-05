@@ -100,9 +100,9 @@ What swarmy adds:
 - **Local only.** One binary on your machine: no server, no account to sign up for, no cloud
   relay, no telemetry, no network calls at all. Your transcripts, spend and logins never leave
   the machine.
-- **Hands off.** No hooks or wrappers around the agents, and no automation that types into them.
-  It only reads what Claude Code, Antigravity and Codex already write to disk, so nothing changes
-  in how you run them.
+- **Hands off.** No hooks or wrappers around the agents unless you turn on the
+  [limit guard](#the-limit-guard), and no automation that types into them. It only reads what
+  Claude Code, Antigravity and Codex already write to disk, so nothing changes in how you run them.
 
 | | swarmy | launchers (herdr, claude-squad, …) | usage counters (ccusage, …) |
 |---|---|---|---|
@@ -289,12 +289,22 @@ swarmy models -p 7d                   # per model: cost, cache hits, thinking, e
 swarmy accounts                       # seats, saved logins and the limit left on each
 swarmy prices                         # the price in force for every model and where it comes from
 swarmy jump                           # jump to the Claude Code that has waited for you longest
+swarmy limits --seat current --format json   # for an agent: the limits of the account it runs on
 ```
 
 Periods: `today`, `yesterday`, `week` (the current limit window, the default), `month`, `all`,
 `24h`, `7d`, `YYYY-MM-DD`, `FROM..TO`. Reports take `--account`, `--seat`, `--harness`,
-`--project`, `--model` and `--checkout` filters and `--format table|json|csv`. Every command takes `--mask`. `swarmy man` and
-`swarmy completions <shell>` print the man page and shell completions.
+`--project`, `--model` and `--checkout` filters. `report`, `models`, `prices` and `limits` take
+`--format table|json|csv`. Every command takes `--mask`. `swarmy help <command>` lists a
+command's options; `swarmy man` and `swarmy completions <shell>` print the man page and shell
+completions.
+
+`swarmy limits --format json` gives, per account, the seats holding it and its saved logins, and
+per window the reading, the estimate now, its `level` (`ok`, `warn`, `bad`, `reached`),
+`runs_out_at`, `at_reset` (where it ends at this pace) and the guard's line and state.
+`--seat current` keeps only the account of the Claude Code running the command
+(`CLAUDE_CONFIG_DIR`, else `~/.claude`), so an agent can watch its own limit. The
+[limit guard](#the-limit-guard) does the watching for it.
 
 ## The status line
 
@@ -325,12 +335,54 @@ swarmy setup              # asks before each change
 swarmy setup --yes        # no questions
 swarmy setup --no-vault   # only the status line
 swarmy setup --remove     # take it out again (restores the one it wrapped)
+swarmy setup --guard      # the limit guard, seat by seat (below)
 ```
 
 By hand, add this to each config dir's `settings.json`; `swarmy doctor` says which have it:
 
 ```json
 "statusLine": { "type": "command", "command": "/path/to/swarmy statusline" }
+```
+
+## The limit guard
+
+Optional, for long runs: keep part of an account's week for yourself, and have agents stop
+before they use it.
+
+```toml
+# config.toml
+[guard]
+week = 85                  # agents stop at 85% of the week, on every account
+wrap_up = 5                # and are told to wrap up 5 points before (0: no warning)
+
+[guard.account.personal]   # one account's own line: a saved login's label or email, an
+                           # [accounts] name or the account uuid (`swarmy doctor` checks it)
+week = 80
+five_hour = 95
+```
+
+`swarmy setup --guard` asks, seat by seat, whether to add a `PreToolUse` hook to the seat's
+`settings.json` (backed up first). Claude Code then runs `swarmy guard` before every tool call
+in that seat, in subagents too:
+
+- **below the line minus `wrap_up`** nothing happens;
+- **within `wrap_up` of it** the call goes on, and each agent is told once: finish the step you
+  are on, leave the work where someone can pick it up, write down what is done and what is left;
+- **at the line** the call is refused and the agent is asked for that summary; a tool call in
+  its next response ends its turn, and Claude Code shows you why and how to go on.
+
+The guard acts on the exact numbers the [status line](#the-status-line) records after every
+response, so a seat needs the status line to be guarded. Seats on one account share its limit:
+the newest number from any of them counts. A seat without the hook keeps working, so the rest of
+the week stays yours there. The guard reads a few small files and never stands in the way by
+mistake: anything it cannot read lets the call go on, and so does a new window. After a vault
+switch it waits for the new account's numbers.
+
+```sh
+swarmy setup --guard            # add the hook to the seats you pick
+swarmy setup --guard --remove   # take it out again
+SWARMY_GUARD=off claude         # one Claude Code that the guard lets through
+swarmy doctor                   # which seats are guarded, and the line of every account
 ```
 
 ## Limits and accounts
@@ -441,7 +493,8 @@ refreshes every 3 seconds.
 
 - **No network access and no telemetry.** Nothing leaves your machine.
 - **Read-only.** swarmy reads Claude Code's directories and writes into them only when you ask:
-  a vault switch, and `swarmy setup` (after a yes, with a backup).
+  a vault switch, and `swarmy setup` (after a yes, with a backup). The limit guard, when you add
+  it, only reads; it keeps notes of what it told whom in swarmy's own data dir.
 - **Its own data** (the index, the vault, the status-line readings) lives in swarmy's data dir:
   `~/.local/share/swarmy/` on Linux, `~/Library/Application Support/swarmy/` on macOS,
   `%APPDATA%\swarmy\data` on Windows (`SWARMY_DATA_DIR` moves it).
@@ -483,6 +536,14 @@ lines = 2                          # a second line: model and effort, git branch
 refresh_seconds = 10               # written into Claude Code's refreshInterval by `swarmy setup`
 reserve = 0                        # columns kept free for Claude Code's own notifications
 mask = false                       # hide session names
+
+[guard]                            # the limit guard (`swarmy setup --guard`)
+week = 85                          # agents stop at 85% of the week (unset: no line)
+five_hour = 100                    # 100: no line on this window
+wrap_up = 5                        # told once to wrap up this many points before
+
+[guard.account.personal]           # one account's lines (saved login label or email, or uuid)
+week = 80
 
 [storage]
 keep_raw_days = 14                 # days of per-request detail; older spend is kept per quarter hour

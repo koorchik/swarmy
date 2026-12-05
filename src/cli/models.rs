@@ -22,14 +22,22 @@ pub fn run(ctx: &Ctx, a: &PeriodFilterArgs) -> anyhow::Result<()> {
     let total = idx.total(span, &filter)?;
     let subs = idx.model_substitutions(span, &filter)?;
     let efforts: Vec<(String, String, f64)> = idx.matrix(Dim::Model, Dim::Effort, span, &filter)?;
-    if a.format == Format::Json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "models": rows, "total": total, "substitutions": subs, "effort_cost": efforts,
-            }))?
-        );
-        return Ok(());
+    match a.format {
+        Format::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "models": rows, "total": total, "substitutions": subs, "effort_cost": efforts,
+                }))?
+            );
+            return Ok(());
+        }
+        // One row per model, as `report --by model` writes it.
+        Format::Csv => {
+            print!("{}", super::report::rows_csv(&rows));
+            return Ok(());
+        }
+        Format::Table => {}
     }
     let p = &ctx.painter;
     println!(

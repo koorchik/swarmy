@@ -49,27 +49,7 @@ pub fn run(ctx: &Ctx, a: &ReportArgs) -> anyhow::Result<()> {
             return Ok(());
         }
         Format::Csv => {
-            println!(
-                "key,label,requests,input,cache_write_5m,cache_write_1h,cache_read,output,thinking,web_search,cost_usd,unpriced"
-            );
-            for r in &rows {
-                let u = r.usage;
-                println!(
-                    "{},{},{},{},{},{},{},{},{},{},{:.6},{}",
-                    csv(&r.key),
-                    csv(&r.label),
-                    r.requests,
-                    u.input,
-                    u.cache_write_5m,
-                    u.cache_write_1h,
-                    u.cache_read,
-                    u.output,
-                    u.thinking,
-                    u.web_search,
-                    r.cost,
-                    r.unpriced
-                );
-            }
+            print!("{}", rows_csv(&rows));
             return Ok(());
         }
         Format::Table => {}
@@ -267,7 +247,33 @@ fn mask_paths(dim: Dim, rows: &mut [Row], show: impl Fn(&str) -> String) {
     }
 }
 
-fn csv(s: &str) -> String {
+/// Spend rows as CSV, raw numbers (`report` and `models`).
+pub(super) fn rows_csv(rows: &[Row]) -> String {
+    let mut out = String::from(
+        "key,label,requests,input,cache_write_5m,cache_write_1h,cache_read,output,thinking,web_search,cost_usd,unpriced\n",
+    );
+    for r in rows {
+        let u = r.usage;
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{:.6},{}\n",
+            csv(&r.key),
+            csv(&r.label),
+            r.requests,
+            u.input,
+            u.cache_write_5m,
+            u.cache_write_1h,
+            u.cache_read,
+            u.output,
+            u.thinking,
+            u.web_search,
+            r.cost,
+            r.unpriced
+        ));
+    }
+    out
+}
+
+pub(super) fn csv(s: &str) -> String {
     if s.contains([',', '"', '\n']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -278,6 +284,31 @@ fn csv(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_as_csv_quote_what_needs_it() {
+        let row = Row {
+            key: "/w/shop".into(),
+            label: "shop, the \"new\" one".into(),
+            requests: 3,
+            usage: crate::core::usage::Usage {
+                input: 10,
+                output: 5,
+                ..Default::default()
+            },
+            cost: 1.5,
+            unpriced: 0,
+            pending: 0,
+        };
+        let text = rows_csv(&[row]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("key,label,requests,input,"));
+        assert_eq!(
+            lines[1],
+            "/w/shop,\"shop, the \"\"new\"\" one\",3,10,0,0,0,5,0,0,1.500000,0"
+        );
+    }
 
     /// Review B-M25: `report --mask --format csv|json` printed the git root (with the home dir)
     /// in the `key` column; only the table's label was masked.

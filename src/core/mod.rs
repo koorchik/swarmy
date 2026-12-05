@@ -12,6 +12,7 @@
 #![cfg_attr(not(test), deny(clippy::cast_possible_wrap))]
 #![cfg_attr(not(test), deny(clippy::cast_sign_loss))]
 
+pub mod guard;
 pub mod harness;
 pub mod ids;
 pub mod jwt;

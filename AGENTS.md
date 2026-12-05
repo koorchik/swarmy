@@ -24,6 +24,8 @@ logins. Users run it in a spare terminal, mostly on laptops.
   `store::rewrite_merging`, which fails rather than write over a version it has not read; a failed
   second write puts the first back. Read paths (`Ctx`, reports) use `Vault::seat_states` (no lock,
   no write); the dashboard does the bookkeeping with `Vault::try_edit` (skipped when busy).
+  The limit guard (`src/guard`, opt-in through `swarmy setup --guard`) is the one hook around
+  the agents: it only reads, and writes nothing but its own marks in `<data>/guard/`.
 - **No personal data in git**: no real home paths, user names, emails, account UUIDs or real config
   dir names in code, tests, fixtures, docs or screenshots. Tests use synthetic data; screenshots and
   GIFs come only from `swarmy demo`. Check the staged diff before every commit.
@@ -83,7 +85,9 @@ logins. Users run it in a spare terminal, mostly on laptops.
 - Limit rules live once, in `src/core/limits.rs`: `Level` (60/85/100 thresholds; front ends only
   map a level to their colour), `current_window`, `runs_out`, `projection_at_reset`, `was_reset`, and `window_of`, the window in force (a reset by hand moves its start; `limits`, the dashboard and `report --period week` all use it). Readings of one window are named by their reset to the minute; a fall counts as a reset only when it holds across sources (`effective_start`).
   Every surface reads an account's limit from `Ctx::latest_readings` (index + seats, newest wins)
-  through `limits::all_reports`; the `limit_threshold_copies` ratchet keeps copies out.
+  through `limits::all_reports`; the `limit_threshold_copies` ratchet keeps copies out. The
+  guard's lines (`[guard]`) are decided once too, in `src/core/guard.rs` (`Lines`, `verdict`):
+  `swarmy guard` and `swarmy limits` both use it.
 - Identities are newtypes in `src/core/ids.rs`: `SeatId` (the first 16 hex digits of the SHA-256
   of the seat's canonical config dir), `SessionId` (`short()` for display, never `[..8]`),
   `AccountId`. Every `seat` column, the vault (`mounted`, `seats`), the status-line files and
@@ -132,11 +136,12 @@ logins. Users run it in a spare terminal, mostly on laptops.
 | `src/claude/` | readers of Claude Code's files: seats discovery, transcripts, registry, `.claude.json`, credentials, projects |
 | `src/index/` | SQLite index (incremental by inode/offset, offsets checked again inside an immediate transaction), schema (in-place `CACHE_STEPS`), queries; `write.rs`: one file's records into the batch transaction; `insights.rs`: efficiency figures (tools, commands, waits, cache, agent types, fleet, conflicts); `prices.rs`: dating Claude Code's prices, repricing; `archive.rs`: rollup columns declared once (`KEYS`, `SUMS`), read plans (a span inside the raw window reads `requests` with the old SQL; one reaching `rolled_until` reads the union with the rollups); `archive_scenarios.rs`: the proof that rolled-up spend reads the same everywhere; `compact.rs`: the compactor (raw rows older than `keep_raw_days` into the rollups, one transaction per 6-hour chunk; giving space back, the one-time `VACUUM`), proved in `compact_scenarios.rs`; `projects.rs`: the cwd → project table, recomputed over raw and rolled-up cwds, never downgraded; `storage.rs`: the index's size, daily samples, last compaction (doctor, SYSTEM); `marks.rs`: read marks, the one rule that keeps a file read again after a compaction from counting rolled-up records twice; `records.rs`: what the index says about its own reading (counts, unreadable files, record types per harness for `doctor`); `scenarios.rs`: scenario tests on synthetic seats; `live.rs`: typed reads for `live` (the connection is private: SQL stays in `index/`). The index reads time from `Index::now` (`set_now` by the dashboard's tick and `Ctx::index`), not the wall clock |
 | `src/live/` | live agent states for the dashboard; `state.rs`: how an agent's state is decided (pure, table-tested) |
+| `src/guard/` | `swarmy guard`, Claude Code's `PreToolUse` hook (`swarmy setup --guard`), its own front end like the status line: the hook's stdin (`input.rs`), the seat's account and its newest status-line readings from every seat's file, the lines of `[guard]` (`config::GuardConf`, names resolved without the index: id, `[accounts]`, saved logins' labels and emails), the answer (`Answer`: nothing, wrap up, refuse, stop the turn) and the marks of what each agent was told (`<data>/guard/`) |
 | `src/statusline/` | `swarmy statusline`, its own front end: Claude Code's stdin (`input.rs`, the ACL), the reading file shared with the dashboard (`reading.rs`), the pure renderer (`render.rs`), the runner (`mod.rs`) |
 | `src/vault/` | login vault (`mod.rs`: `Vault`, `VaultTx`, saving, the invariants every save checks (`logins.rs::violations`), grants taken out kept in `retired.json` for 90 days), what a seat holds and following its login (`seats.rs`), switching (`switch.rs`: a Codex move empties the seat a login leaves first, and refuses while Codex runs), new logins and imports (`new_login.rs`), files, lock and checked writers (`store.rs`, private) |
 | `src/app/` | composition root `Ctx` (dirs, config, seats, prices, index), used by commands and dashboard |
 | `src/limits/` | limit analysis per account (`all_reports`): queries feeding the pure rules of `core::limits` |
-| `src/cli/` | commands: report, models, limits, accounts, doctor, prices, compact |
+| `src/cli/` | commands: report, models, limits, accounts, doctor, prices, compact, setup (status line, guard hook) |
 | `src/tui/` | dashboard: UI loop (`mod.rs`), worker thread (`worker.rs`) on the cadences of `jobs.rs`, analytics passes (`analytics.rs`), state (`app/mod.rs`) and keys (`app/keys.rs`), what needs attention and what gets logged (`alerts.rs`: pure, tested), vault in the LIMITS · SEATS panel (`vault_ui.rs`), boot animation, themes |
 | `src/tui/view/` | drawing: layouts wall / column / tabs, header, footer (`mod.rs`); dialogs and toast (`overlays.rs`); help and legend (`help.rs`); panels that fill any rect (`panels/`, one file per panel, shared helpers in `panels/mod.rs`); primitives (`kit.rs`) |
 | `src/demo.rs` | made-up world for `swarmy demo` and README media (`demo/agy.rs`, `demo/codex.rs`: those harnesses' seats) |
@@ -201,7 +206,7 @@ logins. Users run it in a spare terminal, mostly on laptops.
 - Status line (optional, `swarmy setup`): Claude Code runs `statusLine.command` after each response
   with a JSON on stdin; `rate_limits.{five_hour,seven_day}.{used_percentage,resets_at (epoch s)}`
   are exact. `swarmy statusline` must stay fast (no index, no scan): it writes
-  `<data>/statusline/<seat id>.json` (`SeatId`) and prints one line. A reading (`v` 2) names
+  `<data>/statusline/<seat id>.json` (`SeatId`) and prints one line. A reading (`v` 3) names
   its account (the owner of the session's last response, read from the transcript's tail only
   when the numbers moved; else the seat's `oauthAccount`; for a response after the vault's last
   switch of the seat, `vault::last_switch`, the seat's `oauthAccount`, or no reading while the
@@ -213,6 +218,22 @@ logins. Users run it in a spare terminal, mostly on laptops.
   `statusline/fleet.json` (`src/fleet.rs`; fresh while < `fresh_seconds` and its writer pid runs)
   and otherwise scans the session registries; segments shorten in a fixed order to `$COLUMNS`
   (Claude Code sets it). Keep its vocabulary and glyphs the same as the dashboard's.
+- Hooks (the limit guard, `swarmy setup --guard`): a `PreToolUse` command hook in a seat's
+  `settings.json` (`{"matcher": "*", "hooks": [{"type": "command", "command": "<swarmy> guard",
+  "timeout": 5}]}`) runs before every tool call, in subagents too (`agent_id` in its stdin).
+  Hooks are not given `rate_limits`: the guard reads the status line's reading files. Its answer
+  is JSON on stdout: `hookSpecificOutput.additionalContext` (the agent reads it, the call goes
+  on), `permissionDecision: "deny"` with `permissionDecisionReason` (the call is refused, the
+  agent reads why), and `"continue": false` with `stopReason` (the turn ends; it does not refuse
+  the call by itself, so it goes with the deny). `systemMessage` is shown to the user only. An
+  exit code of 2 refuses the call, so `swarmy guard` always exits 0; a hook that times out lets
+  the call go on. A `Stop` hook can only keep a turn going, never end it. Verified on 2.1.337
+  (`claude -p` in a scratch project): the agent reads `additionalContext` and goes on; after a
+  deny it writes its summary and ends the turn; `continue: false` ends the turn at once
+  (`terminal_reason: "hook_stopped"`), before the model writes anything; a model's parallel
+  tool calls each run the hook, a second or so apart, so calls within `STOP_GRACE_S` of an
+  agent's first refusal are refused again rather than ending its turn; a subagent's hook input
+  has `agent_id` and `agent_type`, and its denials reach the subagent, not the parent.
 - Testing `setup` or anything that discovers seats: seats are also found through running
   `claude` processes' `CLAUDE_CONFIG_DIR`, so a fake `HOME` is NOT isolation — the real seats
   still show up. Set `SWARMY_ISOLATED=1` together with the fake `HOME` (it also ignores

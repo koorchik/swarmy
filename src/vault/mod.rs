@@ -280,6 +280,12 @@ pub fn last_switch(dir: &Path, seat: &SeatId) -> anyhow::Result<Option<LastSwitc
     }))
 }
 
+/// The saved logins as `logins.json` last recorded them: one read, no lock, no write, and no
+/// vault dir made when there is none, for `swarmy guard` (it names accounts by their labels).
+pub fn saved_logins(dir: &Path) -> anyhow::Result<Vec<Login>> {
+    Ok(read_view(dir)?.logins)
+}
+
 fn read_view(dir: &Path) -> anyhow::Result<Index> {
     let (mut index, _) = read_index(dir)?;
     index.dedupe_labels();

@@ -32,12 +32,19 @@ pub fn run(ctx: &Ctx, format: Format) -> anyhow::Result<()> {
         .keys()
         .filter_map(|m| prices.lookup(m, today).map(|e| (m.clone(), e.clone())))
         .collect();
-    if format == Format::Json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rows.iter().map(|(_, e)| e).collect::<Vec<_>>())?
-        );
-        return Ok(());
+    match format {
+        Format::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rows.iter().map(|(_, e)| e).collect::<Vec<_>>())?
+            );
+            return Ok(());
+        }
+        Format::Csv => {
+            print!("{}", prices_csv(&rows, &seat_label));
+            return Ok(());
+        }
+        Format::Table => {}
     }
     let p = &ctx.painter;
     println!(
@@ -103,4 +110,58 @@ pub fn run(ctx: &Ctx, format: Format) -> anyhow::Result<()> {
         )
     );
     Ok(())
+}
+
+/// `--format csv`: one row per model, USD per million tokens (web search: per request).
+fn prices_csv(
+    rows: &[(String, crate::core::pricing::PriceEntry)],
+    seat_label: &dyn Fn(&crate::core::ids::SeatId) -> String,
+) -> String {
+    use super::report::csv;
+    let mut out = String::from(
+        "model,from,input,output,cache_write_5m,cache_write_1h,cache_read,web_search,fast_multiplier,source\n",
+    );
+    for (m, e) in rows {
+        let r = e.rates;
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{}\n",
+            csv(m),
+            e.from.map_or(String::new(), |d| d.to_string()),
+            r.input,
+            r.output,
+            r.cache_write_5m,
+            r.cache_write_1h,
+            r.cache_read,
+            r.web_search,
+            r.fast_multiplier.map_or(String::new(), |x| x.to_string()),
+            csv(&e.source.label(seat_label)),
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_has_one_row_per_model_with_raw_numbers() {
+        let book = crate::core::pricing::PriceBook::builtin();
+        let rows: Vec<_> = book
+            .entries()
+            .iter()
+            .filter(|e| e.model == "claude-sonnet-5-5")
+            .map(|e| (e.model.clone(), e.clone()))
+            .collect();
+        assert!(!rows.is_empty());
+        let text = prices_csv(&rows, &|id| id.to_string());
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("model,from,input,output,"), "{text}");
+        assert!(lines[1].starts_with("claude-sonnet-5-5,"), "{text}");
+        assert_eq!(
+            lines[1].split(',').count(),
+            lines[0].split(',').count(),
+            "{text}"
+        );
+    }
 }

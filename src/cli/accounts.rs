@@ -39,19 +39,25 @@ pub enum AccountsCmd {
     },
     /// Save the login a seat uses now.
     Capture {
+        /// The seat: its label, its id or its dir.
         seat: String,
+        /// The name to save the login under (default: the seat's label).
         #[arg(long)]
         label: Option<String>,
     },
     /// Import a backup holding `{"claudeAiOauth": {...}}` (or a whole credentials file).
     Import {
+        /// The backup file.
         file: PathBuf,
+        /// The name to save the login under.
         #[arg(long)]
         label: String,
     },
     /// Put a saved login into a seat (the seat's current login is saved first).
     Switch {
+        /// The seat: its label, its id or its dir.
         seat: String,
+        /// The saved login: its label, its id or its email.
         login: String,
         /// Switch even though the seat's harness is running in it.
         #[arg(long)]
@@ -59,6 +65,7 @@ pub enum AccountsCmd {
     },
     /// Log into a new account in a scratch seat (runs `claude` or `agy` there) and save it.
     Add {
+        /// The name to save the new login under.
         #[arg(long)]
         label: String,
         /// The harness the login is for.
@@ -67,7 +74,9 @@ pub enum AccountsCmd {
     },
     /// Rename a saved login (labels are unique per harness).
     Rename {
+        /// The saved login: its label, its id or its email.
         login: String,
+        /// Its new label.
         new_label: String,
         /// The harness of the login, when its label names logins of two harnesses.
         #[arg(long, value_enum)]
@@ -75,7 +84,9 @@ pub enum AccountsCmd {
     },
     /// Forget a saved login.
     Rm {
+        /// The saved login: its label, its id or its email.
         login: String,
+        /// Forget it even while it is in a seat.
         #[arg(long)]
         force: bool,
         /// The harness of the login, when its label names logins of two harnesses.
