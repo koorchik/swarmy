@@ -3,7 +3,7 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
-## Unreleased
+## v0.2.12
 
 A limit line for agents, and limits that agents can read.
 
