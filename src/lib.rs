@@ -15,6 +15,7 @@ pub(crate) mod diag;
 pub mod errors;
 pub(crate) mod fleet;
 pub(crate) mod fsutil;
+pub(crate) mod guard;
 pub(crate) mod index;
 pub(crate) mod limits;
 pub(crate) mod live;

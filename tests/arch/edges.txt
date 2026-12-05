@@ -51,6 +51,9 @@ cli -> index
 cli -> limits
 # `swarmy statusline` (the status line is its own front end, review M10).
 cli -> statusline
+# `swarmy guard`, Claude Code's PreToolUse hook (its own front end, like the status line);
+# `doctor` and `limits` name the lines it holds accounts to.
+cli -> guard
 cli -> tui
 cli -> ui
 cli -> vault
@@ -68,6 +71,16 @@ fleet -> core
 fleet -> fsutil
 # A temp file that cannot be removed is reported on the debug channel.
 fsutil -> diag
+# `swarmy guard` (Claude Code's PreToolUse hook): the seat of `CLAUDE_CONFIG_DIR` (claude),
+# its `[guard]` lines (config), the rule (core), the status line's reading files it acts on
+# (statusline::reading, a published language), the vault's last switch and saved logins'
+# labels (vault), failures on the debug channel (diag).
+guard -> claude
+guard -> config
+guard -> core
+guard -> diag
+guard -> statusline
+guard -> vault
 index -> agy
 index -> claude
 index -> codex

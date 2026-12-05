@@ -21,7 +21,16 @@ use crate::ui::style::{ColorChoice, Painter};
     version,
     about = "Real-time analytics dashboard for coding agents (Claude Code, Antigravity, Codex): live swarm, history, API-equivalent spend, weekly limits, login vault",
     long_about = None,
-    after_help = "Run without a command for the live dashboard. Data never leaves this machine."
+    after_help = "Examples:
+  swarmy                                       the live dashboard
+  swarmy limits                                limits per account and where they went
+  swarmy limits --seat current --format json   this Claude Code's account, for agents
+  swarmy report -p 7d --by day --format csv    spend per day as CSV
+  swarmy accounts switch work bob              put saved login bob into seat work
+  swarmy setup --guard                         stop agents at a line in config.toml [guard]
+
+report, models, prices and limits print --format table, json or csv.
+Run `swarmy help <command>` for a command's options. Data never leaves this machine."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -48,11 +57,20 @@ pub enum Command {
     Models(PeriodFilterArgs),
     /// Weekly / 5-hour limits per account: where they went and when they run out.
     Limits {
+        /// Output: table for people, json for scripts and agents (adds seats, level, runs_out_at,
+        /// at_reset and the guard's line per window), csv with one row per account and window.
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
-        /// Projects to list per window.
+        /// Projects to list per window (table and json).
         #[arg(long, default_value_t = 8)]
         top: usize,
+        /// Only the account this seat holds now: its label, its id, its dir, or `current` for the
+        /// seat of the Claude Code running this command (`CLAUDE_CONFIG_DIR`, else ~/.claude).
+        #[arg(long)]
+        seat: Option<String>,
+        /// Only this account: its uuid, its email or a saved login's label.
+        #[arg(long)]
+        account: Option<String>,
     },
     /// The login vault: save, switch and list OAuth logins across seats.
     Accounts(accounts::AccountsArgs),
@@ -60,7 +78,8 @@ pub enum Command {
     Doctor,
     /// Roll per-request detail older than the raw window up into the archive and free the space.
     Compact(compact::CompactArgs),
-    /// Optional: add the swarmy status line to Claude Code (exact limits) and save logins.
+    /// Optional: add the swarmy status line to Claude Code (exact limits), save logins; with
+    /// --guard, the limit guard that stops agents at a line you set.
     Setup(setup::SetupArgs),
     /// Jump to the Claude Code that has waited for you the longest (tmux, zellij, kitty, wezterm, iTerm2, Warp).
     Jump {
@@ -74,8 +93,12 @@ pub enum Command {
         #[arg(long)]
         then: Option<String>,
     },
+    /// Used by Claude Code's hook (`swarmy setup --guard`): tells agents to wrap up, then stops
+    /// them, when their account reaches the limit line set in config.toml (`[guard]`).
+    Guard,
     /// The price in force for every model and its source.
     Prices {
+        /// Output: table for people, json for scripts and agents, csv with one row per model.
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
@@ -101,6 +124,7 @@ pub enum Command {
     },
     /// Print shell completions.
     Completions {
+        /// The shell to complete for.
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
@@ -180,6 +204,7 @@ pub struct PeriodFilterArgs {
     pub period: Period,
     #[command(flatten)]
     pub filter: FilterArgs,
+    /// Output: table for people, json for scripts and agents, csv with one row per model.
     #[arg(long, value_enum, default_value_t = Format::Table)]
     pub format: Format,
 }
@@ -197,6 +222,8 @@ pub struct ReportArgs {
     /// Rows to show (time groupings show all).
     #[arg(long, default_value_t = 15)]
     pub top: usize,
+    /// Output: table for people, json for scripts and agents (every row, with the period and
+    /// total), csv with one row per group.
     #[arg(long, value_enum, default_value_t = Format::Table)]
     pub format: Format,
 }
@@ -219,6 +246,10 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
                 crate::config::Config::default()
             });
             crate::statusline::run(&dirs, &config, then.as_deref())
+        }
+        Some(Command::Guard) => {
+            guard();
+            Ok(())
         }
         Some(Command::Man) => {
             clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
@@ -310,7 +341,20 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             match command {
                 Some(Command::Report(a)) => report::run(&ctx, &a),
                 Some(Command::Models(a)) => models::run(&ctx, &a),
-                Some(Command::Limits { format, top }) => limits::run(&ctx, format, top),
+                Some(Command::Limits {
+                    format,
+                    top,
+                    seat,
+                    account,
+                }) => limits::run(
+                    &ctx,
+                    &limits::LimitsArgs {
+                        format,
+                        top,
+                        seat: seat.as_deref(),
+                        account: account.as_deref(),
+                    },
+                ),
                 Some(Command::Accounts(a)) => accounts::run(&ctx, &a),
                 Some(Command::Doctor) => doctor::run(&ctx),
                 Some(Command::Compact(a)) => compact::run(&ctx, &a),
@@ -320,7 +364,15 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
                     if std::io::stdout().is_terminal() {
                         crate::tui::run(ctx, cli.no_boot, cli.eco)
                     } else {
-                        limits::run(&ctx, Format::Table, 8)
+                        limits::run(
+                            &ctx,
+                            &limits::LimitsArgs {
+                                format: Format::Table,
+                                top: 8,
+                                seat: None,
+                                account: None,
+                            },
+                        )
                     }
                 }
                 Some(Command::Setup(a)) => setup::run(&ctx, &a),
@@ -329,12 +381,41 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
                     | Command::Man
                     | Command::Demo { .. }
                     | Command::Statusline { .. }
+                    | Command::Guard
                     | Command::Jump { .. },
                 ) => {
                     unreachable!()
                 }
             }
         }
+    }
+}
+
+/// `swarmy guard`: runs before every tool call of a guarded seat, so it never fails: whatever
+/// it cannot read lets the call go on (an exit code of 2 would refuse it). `SWARMY_GUARD=off`
+/// in Claude Code's environment lets everything through.
+fn guard() {
+    use std::io::Read;
+    let Ok(dirs) = crate::config::Dirs::resolve() else {
+        return;
+    };
+    let config = crate::config::Config::load(&dirs).unwrap_or_else(|e| {
+        crate::diag::log("config", &format!("{e:#}"));
+        crate::config::Config::default()
+    });
+    let mut text = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut text) {
+        crate::diag::log("guard", &format!("stdin: {e}"));
+    }
+    let bypass = std::env::var("SWARMY_GUARD").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "no" | "false"
+        )
+    });
+    let answer = crate::guard::run(&dirs, &config, &text, chrono::Utc::now(), bypass);
+    if let Some(json) = answer.json() {
+        println!("{json}");
     }
 }
 
@@ -429,6 +510,56 @@ fn jump(list: bool) -> anyhow::Result<()> {
         }
         crate::terminal::Jump::Unreachable(why) | crate::terminal::Jump::Failed(why) => {
             anyhow::bail!(why)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every option, argument and command a person (or an agent reading `swarmy help`) can see
+    /// says what it does.
+    #[test]
+    fn help_describes_everything_it_shows() {
+        fn walk(cmd: &clap::Command, path: &str, missing: &mut Vec<String>) {
+            for arg in cmd.get_arguments() {
+                let id = arg.get_id().as_str();
+                if arg.is_hide_set() || id == "help" || id == "version" {
+                    continue;
+                }
+                if arg.get_help().is_none() && arg.get_long_help().is_none() {
+                    missing.push(format!("{path} <{id}>"));
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                if sub.is_hide_set() || sub.get_name() == "help" {
+                    continue;
+                }
+                let at = format!("{path} {}", sub.get_name());
+                if sub.get_about().is_none() {
+                    missing.push(format!("{at} (what it does)"));
+                }
+                walk(sub, &at, missing);
+            }
+        }
+        let mut cmd = Cli::command();
+        cmd.build();
+        let mut missing = Vec::new();
+        walk(&cmd, "swarmy", &mut missing);
+        assert!(missing.is_empty(), "no help text for: {missing:#?}");
+    }
+
+    #[test]
+    fn top_level_help_shows_machine_output_and_the_guard() {
+        let help = Cli::command().render_long_help().to_string();
+        for s in [
+            "--format json",
+            "--seat current",
+            "setup --guard",
+            "swarmy help <command>",
+        ] {
+            assert!(help.contains(s), "{s} is not in:\n{help}");
         }
     }
 }

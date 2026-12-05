@@ -8,8 +8,10 @@ use anyhow::Context;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
+use crate::core::guard::Lines;
 use crate::core::harness::Harness;
 use crate::core::pricing::{PriceBook, RateOverrides, Rates};
+use crate::core::units::Pct;
 use crate::errors::ConfigError;
 use crate::model::project::Alias;
 
@@ -82,6 +84,8 @@ pub struct Config {
     pub theme: Option<ThemeName>,
     /// How long per-request detail is kept, and the size the index may grow to.
     pub storage: StorageConf,
+    /// Where agents in guarded seats stop (`swarmy setup --guard`, `swarmy guard`).
+    pub guard: GuardConf,
     /// Harnesses to skip during auto-discovery (e.g. `disabled_harnesses = ["agy"]`).
     pub disabled_harnesses: Vec<Harness>,
 }
@@ -160,6 +164,93 @@ impl Default for StorageConf {
             budget_mb: crate::core::storage::DEFAULT_BUDGET_MB,
             auto_compact: true,
         }
+    }
+}
+
+/// `[guard]` in config.toml: the limit lines at which agents in guarded seats (`swarmy setup
+/// --guard`) are told to wrap up and then stop. Nothing is set by default: no line, no stop.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuardConf {
+    /// % of the week at which agents stop, on every account.
+    pub week: Option<f64>,
+    /// % of the 5-hour window at which agents stop, on every account.
+    pub five_hour: Option<f64>,
+    /// Points before a line at which agents are told once to wrap up (unset: 5; 0: never).
+    pub wrap_up: Option<f64>,
+    /// Lines of one account, keyed by a saved login's label or email, its `[accounts]` name or
+    /// its uuid (what `swarmy guard` knows without the index); what an entry leaves out comes
+    /// from the lines above.
+    pub account: std::collections::BTreeMap<String, GuardLine>,
+}
+
+/// `[guard.account.<name>]`: one account's own lines.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuardLine {
+    pub week: Option<f64>,
+    pub five_hour: Option<f64>,
+    pub wrap_up: Option<f64>,
+}
+
+impl GuardConf {
+    /// Some line below 100% anywhere: otherwise `swarmy guard` reads nothing at all.
+    pub fn is_set(&self) -> bool {
+        let on = |l: Option<f64>| l.is_some_and(|l| l < Lines::OFF_AT);
+        on(self.week)
+            || on(self.five_hour)
+            || self.account.values().any(|a| on(a.week) || on(a.five_hour))
+    }
+
+    /// The `[guard.account.*]` key that names the account known by `names` (its id, uuids,
+    /// labels, emails), compared without case; the first in key order when several do.
+    pub fn key_for<'a>(&'a self, names: &[String]) -> Option<&'a str> {
+        self.account
+            .keys()
+            .find(|k| names.iter().any(|n| n.eq_ignore_ascii_case(k.trim())))
+            .map(String::as_str)
+    }
+
+    /// The lines of the account known by `names`: its own entry over the lines for every account.
+    pub fn lines_for(&self, names: &[String]) -> Lines {
+        let own = self.key_for(names).and_then(|k| self.account.get(k));
+        let pick = |own: Option<f64>, all: Option<f64>| own.or(all).map(Pct::new);
+        Lines {
+            week: pick(own.and_then(|a| a.week), self.week),
+            five_hour: pick(own.and_then(|a| a.five_hour), self.five_hour),
+            wrap_up: pick(own.and_then(|a| a.wrap_up), self.wrap_up)
+                .unwrap_or(Pct::new(Lines::DEFAULT_WRAP_UP)),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let check = |at: &str, l: &GuardLine| -> Result<(), String> {
+            for (name, v) in [("week", l.week), ("five_hour", l.five_hour)] {
+                if let Some(v) = v
+                    && !(v.is_finite() && v > 0.0 && v <= Lines::OFF_AT)
+                {
+                    return Err(format!("{at} {name}: a % above 0, at most 100 (got {v})"));
+                }
+            }
+            if let Some(w) = l.wrap_up
+                && !(w.is_finite() && (0.0..50.0).contains(&w))
+            {
+                return Err(format!("{at} wrap_up: points from 0 to under 50 (got {w})"));
+            }
+            Ok(())
+        };
+        check(
+            "[guard]",
+            &GuardLine {
+                week: self.week,
+                five_hour: self.five_hour,
+                wrap_up: self.wrap_up,
+            },
+        )?;
+        for (k, l) in &self.account {
+            check(&format!("[guard.account.{k}]"), l)?;
+        }
+        Ok(())
     }
 }
 
@@ -247,6 +338,7 @@ impl Config {
     /// Rules TOML cannot express: prices are finite and not negative; a subscription costs a
     /// finite amount above zero (review A-M5: a negative or NaN price gave a payback figure).
     pub fn validate(&self) -> Result<(), String> {
+        self.guard.validate()?;
         for (account, usd) in &self.subscription {
             if !(usd.is_finite() && *usd > 0.0) {
                 return Err(format!(
@@ -402,10 +494,16 @@ mod tests {
             [storage]
             keep_raw_days = 21
             auto_compact = false
+            [guard]
+            week = 85
+            [guard.account.personal]
+            five_hour = 95
             "#,
         )
         .unwrap();
         assert_eq!(c.stall_minutes(), 30);
+        assert!(c.guard.is_set());
+        assert_eq!(c.guard.account["personal"].five_hour, Some(95.0));
         assert_eq!(c.storage.keep_raw_days, Some(21));
         assert!(!c.storage.auto_compact);
         assert_eq!(
@@ -429,6 +527,81 @@ mod tests {
         assert!(
             toml::from_str::<Config>("bogus = 1").is_err(),
             "typos are reported"
+        );
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn guard_lines_come_from_the_account_entry_over_the_defaults() {
+        let c: Config = toml::from_str(
+            r#"
+            [guard]
+            week = 85
+            wrap_up = 4
+            [guard.account.bob]
+            week = 100
+            [guard.account."alice@example.com"]
+            five_hour = 90
+            "#,
+        )
+        .unwrap();
+        let g = &c.guard;
+        // An account named by nothing in the config: the lines for every account.
+        let other = g.lines_for(&names(&["acc-3/org-1", "acc-3"]));
+        assert_eq!(other.week, Some(Pct::new(85.0)));
+        assert_eq!(other.five_hour, None);
+        assert_eq!(other.wrap_up, Pct::new(4.0));
+        // bob turns the week off; what his entry leaves out comes from above.
+        let bob = g.lines_for(&names(&["acc-2/org-1", "bob"]));
+        assert_eq!(bob.week, Some(Pct::new(100.0)));
+        assert!(!bob.is_set());
+        // Matched by email, without case.
+        let alice = g.lines_for(&names(&["acc-1/org-1", "Alice@Example.com"]));
+        assert_eq!(alice.week, Some(Pct::new(85.0)));
+        assert_eq!(alice.five_hour, Some(Pct::new(90.0)));
+        assert_eq!(
+            g.key_for(&names(&["ALICE@example.com"])),
+            Some("alice@example.com")
+        );
+        // No `wrap_up` anywhere: 5 points.
+        assert_eq!(
+            GuardConf::default().lines_for(&[]).wrap_up,
+            Pct::new(Lines::DEFAULT_WRAP_UP)
+        );
+    }
+
+    #[test]
+    fn guard_is_set_only_by_a_line_below_100() {
+        assert!(!GuardConf::default().is_set());
+        let off: Config = toml::from_str("[guard]\nweek = 100\nwrap_up = 3\n").unwrap();
+        assert!(!off.guard.is_set());
+        let one: Config = toml::from_str("[guard.account.bob]\nfive_hour = 90\n").unwrap();
+        assert!(one.guard.is_set());
+    }
+
+    #[test]
+    fn guard_lines_outside_their_range_are_config_errors() {
+        for (text, says) in [
+            ("[guard]\nweek = 0\n", "[guard] week"),
+            ("[guard]\nweek = 120\n", "[guard] week"),
+            ("[guard]\nwrap_up = 50\n", "[guard] wrap_up"),
+            (
+                "[guard.account.bob]\nfive_hour = -1\n",
+                "[guard.account.bob] five_hour",
+            ),
+        ] {
+            let c: Config = toml::from_str(text).unwrap();
+            let e = c.validate().unwrap_err();
+            assert!(e.contains(says), "{text}: {e}");
+        }
+        let ok: Config = toml::from_str("[guard]\nweek = 100\nwrap_up = 0\n").unwrap();
+        assert!(ok.validate().is_ok());
+        assert!(
+            toml::from_str::<Config>("[guard]\nweeks = 85\n").is_err(),
+            "unknown keys are errors"
         );
     }
 }

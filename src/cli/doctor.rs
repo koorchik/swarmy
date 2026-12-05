@@ -408,6 +408,50 @@ pub fn run(ctx: &Ctx) -> anyhow::Result<()> {
         }
     }
     println!();
+    println!("{}", p.paint("GUARD", Tone::Header));
+    let seats: Vec<GuardSeat> = ctx
+        .seats
+        .iter()
+        .filter(|s| s.harness.supports_statusline())
+        .map(|s| GuardSeat {
+            label: &s.label,
+            guarded: super::setup::seat_has_guard(s),
+            status_line: matches!(
+                super::setup::seat_status_line(s),
+                super::setup::StatusLine::Swarmy { .. }
+            ),
+        })
+        .collect();
+    let logins = crate::vault::saved_logins(&ctx.dirs.vault_dir()).unwrap_or_else(|e| {
+        crate::diag::log("doctor", &format!("vault unreadable: {e:#}"));
+        Vec::new()
+    });
+    let mut accounts: Vec<crate::core::ids::AccountId> = ctx
+        .seat_info
+        .iter()
+        .filter_map(|si| si.account.as_ref().map(|a| a.id()))
+        .chain(
+            logins
+                .iter()
+                .filter(|l| l.harness == Harness::Claude)
+                .filter_map(|l| l.account_uuid.as_deref())
+                .map(crate::core::ids::AccountId::new),
+        )
+        .collect();
+    accounts.sort();
+    accounts.dedup();
+    let named: Vec<(crate::core::ids::AccountId, String)> = accounts
+        .into_iter()
+        .map(|a| {
+            let name = ctx.shown_account_name(a.as_str());
+            (a, name)
+        })
+        .collect();
+    for line in guard_section(p, &ctx.config, &seats, &named, &logins) {
+        println!("{line}");
+    }
+
+    println!();
     println!("{}", p.paint("CONFIG", Tone::Header));
     let cfg = ctx.dirs.config_file();
     println!(
@@ -422,6 +466,99 @@ pub fn run(ctx: &Ctx) -> anyhow::Result<()> {
         }
     );
     Ok(())
+}
+
+/// A Claude Code seat as the GUARD section sees it.
+struct GuardSeat<'a> {
+    label: &'a str,
+    guarded: bool,
+    status_line: bool,
+}
+
+/// The GUARD section: which seats have the guard hook, what keeps it from working, and the line
+/// of every account as the hook itself resolves it (`guard::lines_of`), so what doctor says is
+/// what the hook does.
+fn guard_section(
+    p: &crate::ui::style::Painter,
+    config: &crate::config::Config,
+    seats: &[GuardSeat],
+    accounts: &[(crate::core::ids::AccountId, String)],
+    logins: &[crate::vault::Login],
+) -> Vec<String> {
+    use crate::core::limits::WindowKind;
+    let ok = |s: &str| format!("{} {s}", p.paint("[ OK ]", Tone::Good));
+    let warn = |s: &str| format!("{} {s}", p.paint("[WARN]", Tone::Warn));
+    let info = |s: &str| format!("{} {s}", p.paint("[ .. ]", Tone::Dim));
+    let mut out = Vec::new();
+    let guarded: Vec<&str> = seats
+        .iter()
+        .filter(|s| s.guarded)
+        .map(|s| s.label)
+        .collect();
+    if guarded.is_empty() {
+        out.push(info(if config.guard.is_set() {
+            "config.toml has [guard] lines, but no seat has the guard hook (`swarmy setup --guard`)"
+        } else {
+            "no seat has the guard hook (optional: `swarmy setup --guard` stops agents at a line you set)"
+        }));
+        if !config.guard.is_set() {
+            return out;
+        }
+    } else {
+        out.push(ok(&format!(
+            "guard hook in: {} (before every tool call)",
+            guarded.join(", ")
+        )));
+    }
+    for s in seats.iter().filter(|s| s.guarded && !s.status_line) {
+        out.push(warn(&format!(
+            "guard in {} without the swarmy status line: it has no numbers there (`swarmy setup`)",
+            s.label
+        )));
+    }
+    if !config.guard.is_set() {
+        out.push(warn(
+            "no line in config.toml [guard]: the guard lets everything through",
+        ));
+        return out;
+    }
+    let mut matched: Vec<&str> = Vec::new();
+    for (id, name) in accounts {
+        let names = crate::guard::names_of(id, config, logins);
+        matched.extend(config.guard.key_for(&names));
+        let lines = config.guard.lines_for(&names);
+        let parts: Vec<String> = [WindowKind::SevenDay, WindowKind::FiveHour]
+            .into_iter()
+            .filter_map(|k| {
+                let line = lines.line(k)?;
+                let word = if k == WindowKind::SevenDay {
+                    "week"
+                } else {
+                    "5-hour"
+                };
+                let from = lines
+                    .wrap_up_at(k)
+                    .filter(|w| *w < line)
+                    .map_or(String::new(), |w| {
+                        format!(", wrap up from {}", fmt::pct(w.get()))
+                    });
+                Some(format!("{word} {}{from}", fmt::pct(line.get())))
+            })
+            .collect();
+        out.push(if parts.is_empty() {
+            info(&format!("{name}: no line"))
+        } else {
+            ok(&format!("{name}: agents stop at {}", parts.join("; ")))
+        });
+    }
+    for k in config.guard.account.keys() {
+        if !matched.contains(&k.as_str()) {
+            out.push(warn(&format!(
+                "[guard.account.{k}] names no account: use a saved login's label or email, an [accounts] name or the account uuid"
+            )));
+        }
+    }
+    out
 }
 
 /// The STORAGE section: the index's size, the raw window and the rollups, growth and the
@@ -634,6 +771,66 @@ mod tests {
     use crate::index::scenarios::{World, at};
     use crate::procs::ProcTable;
     use crate::ui::style::{ColorChoice, Painter};
+
+    #[test]
+    fn the_guard_section() {
+        use crate::core::ids::AccountId;
+        let p = Painter::new(ColorChoice::Never);
+        let cfg = |t: &str| -> Config { toml::from_str(t).unwrap() };
+        let seat = |label, guarded, status_line| GuardSeat {
+            label,
+            guarded,
+            status_line,
+        };
+        let accounts = vec![
+            (AccountId::new("acc-1/org-1"), "personal".to_string()),
+            (AccountId::new("acc-2/org-1"), "work".to_string()),
+        ];
+        // Nothing set, nothing guarded: one line saying it is there to have.
+        let none = guard_section(
+            &p,
+            &Config::default(),
+            &[seat("work", false, true)],
+            &accounts,
+            &[],
+        );
+        assert_eq!(none.len(), 1, "{none:?}");
+        assert!(none[0].contains("swarmy setup --guard"), "{none:?}");
+
+        // A guarded seat without the status line, and no line in the config.
+        let lines = guard_section(
+            &p,
+            &Config::default(),
+            &[seat("lab", true, false)],
+            &accounts,
+            &[],
+        );
+        let text = lines.join("\n");
+        assert!(text.contains("guard hook in: lab"), "{text}");
+        assert!(text.contains("without the swarmy status line"), "{text}");
+        assert!(text.contains("lets everything through"), "{text}");
+
+        // Lines per account as the hook resolves them; a key that names nobody is said.
+        let c = cfg(
+            "[accounts]\n\"acc-1\" = \"personal\"\n[guard]\nweek = 85\n[guard.account.personal]\nweek = 80\nfive_hour = 95\n[guard.account.bobb]\nweek = 50\n",
+        );
+        let text = guard_section(&p, &c, &[seat("work", true, true)], &accounts, &[]).join("\n");
+        assert!(
+            text.contains(
+                "personal: agents stop at week 80%, wrap up from 75%; 5-hour 95%, wrap up from 90%"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("work: agents stop at week 85%, wrap up from 80%"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[guard.account.bobb] names no account"),
+            "{text}"
+        );
+        assert!(!text.contains("[WARN] [guard.account.personal]"), "{text}");
+    }
 
     #[test]
     fn the_storage_section() {

@@ -7,6 +7,11 @@
 //!    The old file is backed up next to it; `swarmy setup --remove` puts things back.
 //! 3. Offers to save the logins the seats hold in the vault, so they can be switched later.
 //!
+//! `swarmy setup --guard` instead offers the limit guard, seat by seat: a `PreToolUse` hook
+//! (`swarmy guard`) in `settings.json` that tells agents to wrap up, then stops them, at the
+//! lines of `[guard]` in config.toml. Only seats with the swarmy status line can have it: the
+//! status line brings the numbers the guard acts on.
+//!
 //! The only files it writes in a config dir are `settings.json` (and its backup), and only after a
 //! yes (or `--yes`).
 
@@ -27,12 +32,17 @@ pub struct SetupArgs {
     /// Answer yes to every question.
     #[arg(long, short)]
     pub yes: bool,
-    /// Take the swarmy status line out of every seat (restoring the one it wrapped).
+    /// Take swarmy out of every seat: the status line (restoring the one it wrapped) and the
+    /// guard hook. With --guard: only the guard hook.
     #[arg(long)]
     pub remove: bool,
     /// Do not offer to save logins in the vault.
     #[arg(long)]
     pub no_vault: bool,
+    /// Offer the limit guard, seat by seat: before each tool call Claude Code asks `swarmy guard`,
+    /// which tells agents to wrap up and then stops them at the lines of `[guard]` in config.toml.
+    #[arg(long)]
+    pub guard: bool,
 }
 
 /// What a seat's `settings.json` has as its status line.
@@ -95,14 +105,19 @@ fn wrapped(cmd: &str) -> Option<String> {
     Some(inner.replace(r"'\''", "'"))
 }
 
-/// The status-line command for this binary, wrapping `previous` when there is one.
-pub fn command_for(exe: &Path, previous: Option<&str>) -> String {
+/// This binary as a command's first word: quoted when its path has a space.
+fn exe_word(exe: &Path) -> String {
     let exe = exe.to_string_lossy();
-    let exe = if exe.contains(' ') {
+    if exe.contains(' ') {
         format!("\"{exe}\"")
     } else {
         exe.into_owned()
-    };
+    }
+}
+
+/// The status-line command for this binary, wrapping `previous` when there is one.
+pub fn command_for(exe: &Path, previous: Option<&str>) -> String {
+    let exe = exe_word(exe);
     match previous {
         Some(p) => format!("{exe} statusline --then {}", sh_quote(p)),
         None => format!("{exe} statusline"),
@@ -173,6 +188,107 @@ pub fn with_status_line(
     }
 }
 
+/// Seconds Claude Code gives the guard before going on without it (a hook that times out does
+/// not refuse the call); the guard takes milliseconds.
+const GUARD_TIMEOUT_S: u64 = 5;
+
+/// Whether a hook command is the guard's (`<path>/swarmy guard`).
+pub fn is_guard_command(cmd: &str) -> bool {
+    cmd.contains("swarmy") && cmd.trim_end().ends_with(" guard")
+}
+
+/// The guard's hook command for this binary.
+pub fn guard_command(exe: &Path) -> String {
+    format!("{} guard", exe_word(exe))
+}
+
+/// The commands of a settings file's `PreToolUse` hooks.
+fn pre_tool_commands(settings: &Map<String, Value>) -> Vec<&str> {
+    settings
+        .get("hooks")
+        .and_then(|h| h.get("PreToolUse"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get("hooks").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|h| h.get("command").and_then(Value::as_str))
+        .collect()
+}
+
+/// Whether a settings file has the guard hook.
+pub fn has_guard(settings: &Map<String, Value>) -> bool {
+    pre_tool_commands(settings)
+        .into_iter()
+        .any(is_guard_command)
+}
+
+/// Whether a seat has the guard hook (`swarmy doctor`).
+pub fn seat_has_guard(seat: &Seat) -> bool {
+    read_settings(&settings_file(seat)).is_ok_and(|s| has_guard(&s))
+}
+
+/// The new `settings.json` content with the guard hook added (or taken out), or `None` when
+/// nothing changes. Other hooks stay as they are; containers left empty by a removal go. A
+/// `hooks` of a shape Claude Code would not read either is not touched: an error says so.
+pub fn with_guard_hook(
+    mut settings: Map<String, Value>,
+    exe: &Path,
+    remove: bool,
+) -> Result<Option<Map<String, Value>>, String> {
+    let shape = "its \"hooks\" is not the shape Claude Code reads; left as it is";
+    if remove {
+        if !has_guard(&settings) {
+            return Ok(None);
+        }
+        let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
+            return Err(shape.into());
+        };
+        let Some(groups) = hooks.get_mut("PreToolUse").and_then(Value::as_array_mut) else {
+            return Err(shape.into());
+        };
+        for g in groups.iter_mut() {
+            if let Some(list) = g.get_mut("hooks").and_then(Value::as_array_mut) {
+                list.retain(|h| {
+                    !h.get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_guard_command)
+                });
+            }
+        }
+        groups.retain(|g| {
+            g.get("hooks")
+                .and_then(Value::as_array)
+                .is_none_or(|l| !l.is_empty())
+        });
+        if groups.is_empty() {
+            hooks.remove("PreToolUse");
+        }
+        if hooks.is_empty() {
+            settings.remove("hooks");
+        }
+        return Ok(Some(settings));
+    }
+    if has_guard(&settings) {
+        return Ok(None);
+    }
+    let hooks = settings
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or(shape)?;
+    let groups = hooks
+        .entry("PreToolUse")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or(shape)?;
+    groups.push(json!({
+        "matcher": "*",
+        "hooks": [{"type": "command", "command": guard_command(exe), "timeout": GUARD_TIMEOUT_S}],
+    }));
+    Ok(Some(settings))
+}
+
 /// Backs up the old file (when there is one) and writes the new one atomically.
 fn write_settings(path: &Path, settings: &Map<String, Value>) -> anyhow::Result<Option<PathBuf>> {
     let backup = if path.exists() {
@@ -227,6 +343,9 @@ pub fn run(ctx: &Ctx, a: &SetupArgs) -> anyhow::Result<()> {
         .iter()
         .filter(|s| s.harness.supports_statusline())
         .collect();
+    if a.guard {
+        return guard_step(ctx, a, &claude_seats, &show);
+    }
     // The status line is Claude Code's; a machine with only agy or Codex seats still gets the
     // saved-logins step below (review A-L2).
     'statusline: {
@@ -328,6 +447,11 @@ pub fn run(ctx: &Ctx, a: &SetupArgs) -> anyhow::Result<()> {
         }
     }
 
+    // `--remove` takes the guard out too: without the status line it has no numbers.
+    if a.remove && !claude_seats.is_empty() {
+        guard_step(ctx, a, &claude_seats, &show)?;
+    }
+
     // 2. Saved logins.
     // Claude Code on macOS keeps its login in the Keychain: say so instead of offering nothing.
     if !a.remove
@@ -396,6 +520,121 @@ pub fn run(ctx: &Ctx, a: &SetupArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `swarmy setup --guard`: the guard hook, seat by seat; with `--remove`, out of every seat.
+fn guard_step(
+    ctx: &Ctx,
+    a: &SetupArgs,
+    seats: &[&Seat],
+    show: &dyn Fn(&Path) -> String,
+) -> anyhow::Result<()> {
+    let p = &ctx.painter;
+    if seats.is_empty() {
+        println!("No Claude Code config dir found: no seat to guard.");
+        return Ok(());
+    }
+    let exe = std::env::current_exe().context("cannot find the swarmy binary")?;
+    let exe = crate::fsutil::canonical(&exe).unwrap_or(exe);
+    let mut readable: Vec<(&Seat, Map<String, Value>)> = Vec::new();
+    for s in seats {
+        match read_settings(&settings_file(s)) {
+            Ok(st) => readable.push((s, st)),
+            // Never taken for an empty file: that seat is left out, and says why.
+            Err(e) => println!("  {} {e:#}", p.paint("skipped:", Tone::Warn)),
+        }
+    }
+    if a.remove {
+        let todo: Vec<&Seat> = readable
+            .iter()
+            .filter(|(_, st)| has_guard(st))
+            .map(|(s, _)| *s)
+            .collect();
+        if todo.is_empty() {
+            println!("No seat has the guard hook.");
+        } else if ask(
+            &format!("Take the guard hook out of {} seat(s)?", todo.len()),
+            a.yes,
+        ) {
+            for s in todo {
+                apply_guard(ctx, s, &exe, true, show)?;
+            }
+        }
+        return Ok(());
+    }
+    println!();
+    println!("The limit guard: before every tool call in a guarded seat, Claude Code asks swarmy");
+    println!(
+        "whether the account has reached the line set in config.toml [guard]. Agents are told"
+    );
+    println!(
+        "once to wrap up a few points before it, and stop at it. A seat without the guard keeps"
+    );
+    println!("working, so the rest of the limit stays yours there.");
+    println!();
+    for (s, st) in &readable {
+        let row = format!("  {:<12} {:<34}", s.label, show(&s.dir));
+        if has_guard(st) {
+            println!("{row} {}", p.paint("guarded ✓", Tone::Good));
+        } else if !matches!(status_line_of(st), StatusLine::Swarmy { .. }) {
+            println!(
+                "{row} {}",
+                p.paint(
+                    "needs the swarmy status line first (swarmy setup)",
+                    Tone::Dim
+                )
+            );
+        } else if ask(&format!("{row} guard it?"), a.yes) {
+            apply_guard(ctx, s, &exe, false, show)?;
+        }
+    }
+    if ctx.config.guard.is_set() {
+        println!("  New Claude Code sessions use it; restart the running ones.");
+        println!("  `swarmy doctor` shows the line of every account.");
+    } else {
+        println!(
+            "\nNo line is set yet: the guard lets everything through. Add one to {}:",
+            show(&ctx.dirs.config_file())
+        );
+        println!("  [guard]");
+        println!("  week = 85                  # agents stop at 85% of the week, on every account");
+        println!("  # wrap_up = 5              # and are told to wrap up 5 points before");
+        println!(
+            "  # [guard.account.personal] # one account's line: saved login label or email, or uuid"
+        );
+        println!("  # week = 80");
+    }
+    Ok(())
+}
+
+/// Adds the guard hook to a seat's `settings.json` (or takes it out), with a backup.
+fn apply_guard(
+    ctx: &Ctx,
+    s: &Seat,
+    exe: &Path,
+    remove: bool,
+    show: &dyn Fn(&Path) -> String,
+) -> anyhow::Result<()> {
+    let p = &ctx.painter;
+    let path = settings_file(s);
+    match with_guard_hook(read_settings(&path)?, exe, remove) {
+        Ok(Some(new)) => {
+            let backup = write_settings(&path, &new)?;
+            println!(
+                "  {} {}{}",
+                p.paint("✓", Tone::Good),
+                show(&path),
+                backup.map_or(String::new(), |b| format!(" (backup: {})", show(&b)))
+            );
+        }
+        Ok(None) => {}
+        Err(why) => println!(
+            "  {} {}: {why}",
+            p.paint("skipped:", Tone::Warn),
+            show(&path)
+        ),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +684,79 @@ mod tests {
             !with_status_line(mine, exe, true, 10)
                 .unwrap()
                 .contains_key("statusLine")
+        );
+    }
+
+    #[test]
+    fn adds_and_removes_the_guard_hook_beside_other_hooks() {
+        let exe = Path::new("/opt/bin/swarmy");
+        // Nothing yet → ours, as Claude Code reads it; other keys stay.
+        let s = with_guard_hook(obj(json!({"model": "opus"})), exe, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s["model"], "opus");
+        let group = &s["hooks"]["PreToolUse"][0];
+        assert_eq!(group["matcher"], "*");
+        assert_eq!(group["hooks"][0]["type"], "command");
+        assert_eq!(group["hooks"][0]["command"], "/opt/bin/swarmy guard");
+        assert_eq!(group["hooks"][0]["timeout"], GUARD_TIMEOUT_S);
+        assert!(has_guard(&s));
+        assert_eq!(
+            with_guard_hook(s.clone(), exe, false),
+            Ok(None),
+            "already there"
+        );
+        // Taken out alone: the containers it made go too.
+        let back = with_guard_hook(s, exe, true).unwrap().unwrap();
+        assert!(!back.contains_key("hooks"), "{back:?}");
+        assert_eq!(
+            with_guard_hook(back, exe, true),
+            Ok(None),
+            "nothing to take out"
+        );
+
+        // Beside someone else's hooks: theirs stay, in and out.
+        let theirs = obj(json!({"hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "notify.sh"}]}]
+        }}));
+        let with = with_guard_hook(theirs.clone(), exe, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(with["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        assert_eq!(with["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+        let without = with_guard_hook(with, exe, true).unwrap().unwrap();
+        assert_eq!(without, theirs, "exactly what was there before");
+
+        // Ours in a group someone else shares: only our entry goes.
+        let shared = obj(json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": "check.sh"},
+            {"type": "command", "command": "/usr/local/bin/swarmy guard"}
+        ]}]}}));
+        let left = with_guard_hook(shared, exe, true).unwrap().unwrap();
+        assert_eq!(
+            left["hooks"]["PreToolUse"][0]["hooks"],
+            json!([{"type": "command", "command": "check.sh"}])
+        );
+    }
+
+    #[test]
+    fn a_hooks_of_another_shape_is_left_alone() {
+        let exe = Path::new("/opt/bin/swarmy");
+        for odd in [json!({"hooks": "x"}), json!({"hooks": {"PreToolUse": {}}})] {
+            assert!(with_guard_hook(obj(odd), exe, false).is_err());
+        }
+    }
+
+    #[test]
+    fn the_guard_command_is_told_from_others() {
+        assert!(is_guard_command("/opt/bin/swarmy guard"));
+        assert!(is_guard_command("\"/opt/my tools/swarmy\" guard"));
+        assert!(!is_guard_command("/opt/bin/swarmy statusline"));
+        assert!(!is_guard_command("/usr/bin/guard"));
+        assert_eq!(
+            guard_command(Path::new("/opt/my tools/swarmy")),
+            "\"/opt/my tools/swarmy\" guard"
         );
     }
 }

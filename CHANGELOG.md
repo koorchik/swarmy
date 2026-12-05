@@ -3,6 +3,32 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
+## Unreleased
+
+A limit line for agents, and limits that agents can read.
+
+- Added: the limit guard. `swarmy setup --guard` adds a `PreToolUse` hook (`swarmy guard`) to the
+  Claude Code seats you pick; `[guard]` in config.toml sets the line (`week = 85`, per account
+  with `[guard.account.<name>]`). A few points before the line (`wrap_up`, 5 by default) each
+  agent is told once to finish its step and write down where it stands; at the line its tool
+  calls are refused, it writes that summary, and a tool call after it ends its turn (subagents
+  are told and stopped on their own). It acts on the exact numbers the status line records, so
+  it needs the status line; anything it cannot read lets the call go on. Seats without the hook
+  keep working on the same account. `SWARMY_GUARD=off` lets a Claude Code through;
+  `swarmy setup --guard --remove` takes the hook out, `swarmy doctor` shows the line of every
+  account.
+- Added: `swarmy limits --seat <seat>|current` and `--account`. `--seat current` is the account
+  of the Claude Code running the command, for agents watching their own limit.
+- Added: `swarmy limits --format json` gives per account the seats holding it and its saved
+  logins, and per window `level`, `runs_out_at`, `at_reset` and the guard's line and state; the
+  fields it had stay as they were.
+- Fixed: `--format csv` printed a table for `limits`, `models` and `prices`; it writes CSV now
+  (`limits`: one row per account and window). `--top` holds for `limits --format json` too
+  (projects left out are counted in `shares_left_out`).
+- Fixed: `swarmy help` describes every option (`--format` and the arguments of
+  `swarmy accounts` had no text), and its top level gives examples, the one for agents
+  included.
+
 ## v0.2.11
 
 Finished agents no longer show as stalled.

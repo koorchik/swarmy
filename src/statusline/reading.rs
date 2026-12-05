@@ -39,6 +39,21 @@ pub struct LiveLimits {
 }
 
 impl LiveLimits {
+    /// The windows it carries as limit readings, taken at `at`; a number that cannot be one
+    /// (`Reading::parse`) is left out.
+    pub fn readings(&self) -> Vec<Reading> {
+        [
+            (WindowKind::FiveHour, self.five_hour),
+            (WindowKind::SevenDay, self.seven_day),
+        ]
+        .into_iter()
+        .filter_map(|(kind, v)| {
+            let (utilization, resets_at) = v?;
+            Reading::parse(kind, utilization, resets_at, self.at)
+        })
+        .collect()
+    }
+
     /// The same account and the same numbers: nothing new.
     fn repeats(&self, other: &LiveLimits) -> bool {
         self.account == other.account
@@ -135,15 +150,7 @@ pub fn merge(
     if cached.as_ref().is_some_and(|c| c.fetched_at >= live.at) {
         return cached;
     }
-    let mut readings: Vec<Reading> = Vec::new();
-    for (kind, v) in [
-        (WindowKind::FiveHour, live.five_hour),
-        (WindowKind::SevenDay, live.seven_day),
-    ] {
-        if let Some((utilization, resets_at)) = v {
-            readings.extend(Reading::parse(kind, utilization, resets_at, live.at));
-        }
-    }
+    let mut readings = live.readings();
     // Windows the status line does not carry (per-model weekly limits) keep the cached values.
     let cached = cached.filter(|c| &c.account_id == account);
     if let Some(c) = cached.as_ref() {
