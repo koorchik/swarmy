@@ -178,7 +178,7 @@ Every [release](https://github.com/koorchik/swarmy/releases/latest) has one stat
 platform, with the man page and shell completions; `SHA256SUMS` covers every file.
 
 ```sh
-V=0.2.13 T=x86_64-unknown-linux-musl     # T from the table below
+V=0.2.14 T=x86_64-unknown-linux-musl     # T from the table below
 curl -fLO https://github.com/koorchik/swarmy/releases/download/v$V/swarmy-$V-$T.tar.gz
 tar xzf swarmy-$V-$T.tar.gz && install -m 755 swarmy-$V-$T/swarmy ~/.local/bin/
 ```
