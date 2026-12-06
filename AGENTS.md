@@ -162,13 +162,14 @@ logins. Users run it in a spare terminal, mostly on laptops.
   (`index::write::takes_over`), so any read order gives the same rows.
 - `session-owner` records give the account per turn; subagent files inherit it from the session.
   They decide a request's account (`index::SEAT_ACCOUNT_AT`); a seat's login history
-  (`seat_accounts`, a change dated by the vault's switch, else when swarmy sees it, never at
+  (`seat_accounts`, a change dated by the vault's switch or, for one it did not make, by the new
+  login's credentials file (`vault::seats::changed_at`), else when swarmy sees it, never at
   `profileFetchedAt`) fills in for sessions without one. They go stale when the seat's login
   changes under a running session (verified on 2.1.332): Claude Code reads `.credentials.json`
   again and sends the next requests under the new login, but keeps writing owner records of the
   account it started with. So after a change of the seat's account, a session begun before it
-  follows the seat (`OWNER_RULE_REV`); the vault keeps `switched_at` across rotations of the
-  login it put there.
+  follows the seat (`OWNER_RULE_REV`); the vault's `switched_at` is the seat's last change of
+  account (its own switch, or a login it did not make), kept across rotations and refreshes.
 - `.credentials.json`: a login (OAuth grant) is named by the refresh token's fingerprint. Claude
   Code (2.1.332) refreshes the access token every few hours and rotates the refresh token on most
   refreshes; `refreshTokenExpiresAt` stays the grant's (recomputed from its clock, so it moves by
@@ -208,12 +209,18 @@ logins. Users run it in a spare terminal, mostly on laptops.
   are exact. `swarmy statusline` must stay fast (no index, no scan): it writes
   `<data>/statusline/<seat id>.json` (`SeatId`) and prints one line. A reading (`v` 3) names
   its account (the owner of the session's last response, read from the transcript's tail only
-  when the numbers moved; else the seat's `oauthAccount`; for a response after the vault's last
-  switch of the seat, `vault::last_switch`, the seat's `oauthAccount`, or no reading while the
-  vault has not confirmed it) and the time its numbers were true (that
+  when the numbers moved or the kept reading names another account than the seat's login;
+  else the seat's `oauthAccount`; for a response after the seat's last account change,
+  `vault::last_switch`, the login's or the seat's `oauthAccount`, or no reading while neither is
+  confirmed) and the time its numbers were true (that
   response's time; a repeat never moves it, an older reading never goes over a newer one). The
   dashboard merges a reading only into the seat's account it names, when newer than
-  `.claude.json`'s. `setup` writes only `settings.json` (backup
+  `.claude.json`'s. Owner records go stale after a `/login` too (verified on 2.1.337), which
+  the vault did not make: when the login names its account
+  (`claude::credentials::grant_account`) and its file was written before the response, the
+  response is that account's, whatever the owner says; the vault dates such a change of
+  account by the credentials file (`vault::seats::changed_at`; a refresh or a re-login of the
+  same account is none). `setup` writes only `settings.json` (backup
   first, never over an older backup) and only after a yes. The status line reads the dashboard's
   `statusline/fleet.json` (`src/fleet.rs`; fresh while < `fresh_seconds` and its writer pid runs)
   and otherwise scans the session registries; segments shorten in a fixed order to `$COLUMNS`
@@ -221,7 +228,8 @@ logins. Users run it in a spare terminal, mostly on laptops.
 - Hooks (the limit guard, `swarmy setup --guard`): a `PreToolUse` command hook in a seat's
   `settings.json` (`{"matcher": "*", "hooks": [{"type": "command", "command": "<swarmy> guard",
   "timeout": 5}]}`) runs before every tool call, in subagents too (`agent_id` in its stdin).
-  Hooks are not given `rate_limits`: the guard reads the status line's reading files. Its answer
+  Hooks are not given `rate_limits`: the guard reads the status line's reading files (not the
+  seat's when its account changed after it, or the login names another account). Its answer
   is JSON on stdout: `hookSpecificOutput.additionalContext` (the agent reads it, the call goes
   on), `permissionDecision: "deny"` with `permissionDecisionReason` (the call is refused, the
   agent reads why), and `"continue": false` with `stopReason` (the turn ends; it does not refuse

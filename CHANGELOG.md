@@ -3,6 +3,16 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
+## Unreleased
+
+- Fixed: after a `/login` in a running Claude Code session, the status line booked the new
+  login's limits to the account the session started with (its `session-owner` records keep
+  naming it), so the seat's account showed no limits and the guard held its agents to the old
+  account's line. A login that names its account (recent Claude Code) now says whose the
+  numbers are, a reading booked wrongly before is booked again at the next line, the guard
+  ignores a reading of another account than the seat's login, and the vault dates a change of
+  account it did not make like a switch of its own.
+
 ## v0.2.12
 
 A limit line for agents, and limits that agents can read.

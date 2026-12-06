@@ -242,6 +242,16 @@ impl AccountId {
         }
     }
 
+    /// Whether two ids name the same account: equal, or the same user where one of them has no
+    /// organization (a bare id from an older record cannot tell one organization from another).
+    pub fn same_account(&self, other: &AccountId) -> bool {
+        if self.has_org() && other.has_org() {
+            self == other
+        } else {
+            self.user_uuid() == other.user_uuid()
+        }
+    }
+
     /// The first 8 characters, for a name of last resort (`acct-1a2b3c4d`).
     pub fn short(&self) -> &str {
         short(&self.0)
@@ -298,6 +308,18 @@ mod tests {
         assert_eq!(SessionId::new("abcdefgé-xyz").short(), "abcdefgé");
         assert_eq!(SessionId::new("ééééééééé").short(), "éééééééé");
         assert_eq!(AccountId::new("ab").short(), "ab");
+    }
+
+    #[test]
+    fn same_account_tells_organizations_apart_only_when_both_name_one() {
+        let team = AccountId::new("u1/org-team");
+        let max = AccountId::new("u1/org-max");
+        let bare = AccountId::new("u1");
+        assert!(team.same_account(&team));
+        assert!(!team.same_account(&max), "one user, two organizations");
+        assert!(bare.same_account(&team) && team.same_account(&bare));
+        assert!(!bare.same_account(&AccountId::new("u2/org-team")));
+        assert!(!AccountId::new("u2").same_account(&bare));
     }
 
     #[test]

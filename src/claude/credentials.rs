@@ -2,9 +2,38 @@
 //! Windows) or, on macOS, a Keychain item. Token values never leave this module except through
 //! `Secret`, which does not print them.
 
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::core::ids::AccountId;
 pub use crate::core::login::{LoginMeta, Secret};
+
+/// The account a seat's login names itself, and when its credentials file was last written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantAccount {
+    pub account: AccountId,
+    pub written_at: DateTime<Utc>,
+}
+
+/// The account of the login in `config_dir`'s `.credentials.json`, when the grant names it
+/// (`accountUuid`/`organizationUuid`, written by recent Claude Code versions). Unlike the
+/// profile in `.claude.json` and the transcripts' `session-owner` records, it always describes
+/// the login Claude Code sends requests with: it reads that file again when it changes
+/// (verified on 2.1.332). None without the file (macOS keeps the login in the Keychain), for a
+/// signed-out seat, a grant that names no account, or a file that cannot be read. One small
+/// read, for `swarmy statusline` and `swarmy guard`; the tokens go no further than this call.
+pub fn grant_account(config_dir: &Path) -> Option<GrantAccount> {
+    let path = config_dir.join(".credentials.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let written_at = DateTime::<Utc>::from(std::fs::metadata(&path).ok()?.modified().ok()?);
+    let account = parse_login(&text).ok()??.meta().account?;
+    Some(GrantAccount {
+        account: AccountId::new(account),
+        written_at,
+    })
+}
 
 /// Extracts `claudeAiOauth` from the text of a credentials file or of a backup holding just
 /// `{"claudeAiOauth": {...}}`.
@@ -68,5 +97,38 @@ mod tests {
                 .is_some()
         );
         assert!(parse_login(r#"{"mcpOAuth":{}}"#).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_grant_names_its_account_only_when_it_carries_one() {
+        let t = tempfile::tempdir().unwrap();
+        let write = |text: &str| std::fs::write(t.path().join(".credentials.json"), text).unwrap();
+        assert_eq!(
+            grant_account(t.path()),
+            None,
+            "no file (macOS: the Keychain)"
+        );
+        write(CREDS);
+        assert_eq!(
+            grant_account(t.path()),
+            None,
+            "an older grant names no account"
+        );
+        write(
+            r#"{"claudeAiOauth":{"accessToken":"sk-a","refreshToken":"sk-r",
+            "accountUuid":"u1","organizationUuid":"org-1"}}"#,
+        );
+        let g = grant_account(t.path()).unwrap();
+        assert_eq!(g.account, AccountId::new("u1/org-1"));
+        let mtime = std::fs::metadata(t.path().join(".credentials.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(g.written_at, DateTime::<Utc>::from(mtime));
+        // Signing out leaves the object with empty tokens: no login, so no account.
+        write(r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","accountUuid":"u1"}}"#);
+        assert_eq!(grant_account(t.path()), None);
+        write("{not json");
+        assert_eq!(grant_account(t.path()), None);
     }
 }

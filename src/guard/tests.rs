@@ -65,13 +65,7 @@ fn call_at(
         Some(a) => format!(r#"{{"session_id":"{session}","agent_id":"{a}"}}"#),
         None => format!(r#"{{"session_id":"{session}"}}"#),
     };
-    decide(
-        &w.dirs,
-        c,
-        &crate::claude::seats::seat_id(dir),
-        &input::parse(&input),
-        at,
-    )
+    decide(&w.dirs, c, dir, &input::parse(&input), at)
 }
 
 const LINE_85: &str = "[guard]\nweek = 85\n";
@@ -207,7 +201,7 @@ fn a_damaged_input_still_decides_by_the_numbers() {
     let a = decide(
         &w.dirs,
         &config(LINE_85),
-        &crate::claude::seats::seat_id(&dir),
+        &dir,
         &input::parse("{not json"),
         now(),
     );
@@ -284,7 +278,7 @@ fn after_a_switch_the_old_numbers_are_not_the_seats() {
     };
     let decide_at = |session: &str, t: DateTime<Utc>| {
         let input = format!(r#"{{"session_id":"{session}"}}"#);
-        decide(&w.dirs, &c, &work.id, &input::parse(&input), t)
+        decide(&w.dirs, &c, &work.dir, &input::parse(&input), t)
     };
     let t0 = Utc::now();
     // Account a past its line, read an hour ago: refused.
@@ -400,4 +394,54 @@ fn old_marks_go_when_a_new_one_is_made() {
 fn percents_read_as_on_screen() {
     assert_eq!(pct(Pct::new(85.0)), "85%");
     assert_eq!(pct(Pct::new(84.64)), "84.6%");
+}
+
+/// The seat's login, naming its account the way recent Claude Code writes it.
+fn named_login(dir: &Path, acc: &str, refresh: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let creds = serde_json::json!({"claudeAiOauth": {"accessToken": format!("at-{refresh}"),
+        "refreshToken": refresh, "expiresAt": 1_795_377_583_375_i64,
+        "accountUuid": acc, "organizationUuid": format!("org-{acc}")}});
+    std::fs::write(dir.join(".credentials.json"), creds.to_string()).unwrap();
+}
+
+/// Seen on Claude Code 2.1.337: after a `/login` in a running session (no vault switch), the
+/// seat's reading was booked to the session's stale owner, and the guard held the agents, now
+/// running under the new login, to the old account's limit. A reading of another account than
+/// the login's is not the seat's; the login's own reading counts, rotated tokens or not.
+#[test]
+fn a_reading_of_another_account_than_the_seats_login_is_not_the_seats() {
+    let w = world();
+    let c = config(LINE_85);
+    let dir = seat_dir(&w, "work");
+    named_login(&dir, "b", "r-b");
+    reading(&w, &dir, "a/org-a", 90.0, Duration::minutes(1));
+    assert_eq!(call(&w, &c, &dir, "s1", None), Answer::Go);
+
+    reading(&w, &dir, "b/org-b", 90.0, Duration::minutes(1));
+    assert!(matches!(
+        call(&w, &c, &dir, "s2", None),
+        Answer::Refuse { .. }
+    ));
+    // Claude Code refreshed the token: the same account, still its numbers.
+    named_login(&dir, "b", "r-b-2");
+    assert!(matches!(
+        call(&w, &c, &dir, "s3", None),
+        Answer::Refuse { .. }
+    ));
+    // A reading of the same user without its organization (an older record) is not refused.
+    reading(&w, &dir, "b", 90.0, Duration::minutes(1));
+    assert!(matches!(
+        call(&w, &c, &dir, "s4", None),
+        Answer::Refuse { .. }
+    ));
+    // A login that names no account (an older grant) changes nothing: the reading decides.
+    let creds = serde_json::json!({"claudeAiOauth": {"accessToken": "at-x",
+        "refreshToken": "r-x", "expiresAt": 1_795_377_583_375_i64}});
+    std::fs::write(dir.join(".credentials.json"), creds.to_string()).unwrap();
+    reading(&w, &dir, "a/org-a", 90.0, Duration::minutes(1));
+    assert!(matches!(
+        call(&w, &c, &dir, "s5", None),
+        Answer::Refuse { .. }
+    ));
 }

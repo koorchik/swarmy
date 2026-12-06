@@ -35,8 +35,9 @@ pub fn current_config_dir(home: &Path) -> PathBuf {
 const TAIL_MAX_BYTES: u64 = 1 << 20;
 
 /// Keeps this call's limit reading when it says something new (`reading::next`): only when the
-/// numbers moved is the transcript's tail read for whose numbers they are and since when, so an
-/// unchanged line costs one small file read. The file is the dashboard's trigger.
+/// numbers moved, or the kept reading names another account than the seat's login does, is the
+/// transcript's tail read for whose numbers they are and since when, so an unchanged line costs
+/// two small file reads. The file is the dashboard's trigger.
 fn record(
     input: &input::Input,
     data: &Path,
@@ -50,7 +51,15 @@ fn record(
     };
     let file = file_for(data, dir);
     let old = read(&file);
-    if reading::same_numbers(old.as_ref(), &windows) {
+    let grant = crate::claude::credentials::grant_account(dir);
+    // A kept reading of another account than the login's (booked under a stale owner by an
+    // older swarmy, or before a `/login`) is looked at again even when the numbers repeat.
+    let foreign = |o: &reading::LiveLimits| {
+        grant
+            .as_ref()
+            .is_some_and(|g| !o.account.same_account(&g.account))
+    };
+    if reading::same_numbers(old.as_ref(), &windows) && !old.as_ref().is_some_and(foreign) {
         return;
     }
     let tail = input
@@ -64,27 +73,34 @@ fn record(
             .and_then(|cj| cj.account)
     };
     let at = tail.last_response.filter(|t| *t <= now).unwrap_or(now);
+    // The account the response went out under, when the login names it and its file has not
+    // changed since the response: Claude Code sends each request with what `.credentials.json`
+    // holds. A file written after the response (a refresh, another login) says nothing about it.
+    let sent_as = grant.filter(|g| g.written_at <= at).map(|g| g.account);
     // A response after the vault switched the seat ran under the seat's login: Claude Code reads
     // `.credentials.json` again, but a session begun before the switch keeps writing
     // `session-owner` records of the account it started with (verified on 2.1.332). Until the
-    // seat's profile names the new account, nobody is known to book the numbers to.
+    // login or the seat's profile names the new account, nobody is known to book the numbers to.
     let switch = crate::vault::last_switch(vault, &crate::claude::seats::seat_id(dir))
         .unwrap_or_else(|e| {
             crate::diag::log("statusline", &format!("vault unreadable: {e:#}"));
             None
         });
     let account = match (switch, tail.owner) {
-        (Some(sw), _) if at >= sw.at => {
-            if !sw.account_known {
-                return;
-            }
-            seat_account().map(|a| a.id())
-        }
+        (Some(sw), _) if at >= sw.at => sent_as.or_else(|| {
+            sw.account_known
+                .then(|| seat_account().map(|a| a.id()))
+                .flatten()
+        }),
+        // The same stale `session-owner` records after a login the vault did not make (a
+        // `/login` in the session, or the vault's change not seen yet): the login names
+        // another account than the owner, so the owner is not who the request went out for.
+        (_, Some(owner)) if sent_as.as_ref().is_some_and(|g| !owner.same_account(g)) => sent_as,
         // Else the session's owner is who the response was for; the seat's login only fills in
         // (or supplies the organization uuid when an older transcript's `session-owner` had none).
         (_, Some(owner)) if owner.has_org() => Some(owner),
         (_, Some(owner)) => Some(owner.completed(seat_account().map(|a| a.id()).as_ref(), &[])),
-        (_, None) => seat_account().map(|a| a.id()),
+        (_, None) => sent_as.or_else(|| seat_account().map(|a| a.id())),
     };
     let Some(account) = account else {
         // Nobody to book the numbers to: better no reading than one under a guessed account.
@@ -445,5 +461,251 @@ mod tests {
             .unwrap();
         record(&input(91.0), &data, &vault, &home, &work.dir, now);
         assert_eq!(booked(), ("b/org-b".to_string(), 91.0));
+    }
+
+    fn ts(s: &str) -> chrono::DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    /// A seat whose login names its account (`accountUuid`/`organizationUuid`, as recent Claude
+    /// Code writes it), the credentials written at `written`, the profile naming the same.
+    fn named_login(dir: &Path, acc: &str, written: chrono::DateTime<Utc>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let creds = serde_json::json!({"claudeAiOauth": {"accessToken": format!("acc-{acc}"),
+            "refreshToken": format!("r-{acc}"), "expiresAt": 1_795_377_583_375_i64,
+            "accountUuid": acc, "organizationUuid": format!("org-{acc}")}});
+        let path = dir.join(".credentials.json");
+        std::fs::write(&path, creds.to_string()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(written.into())
+            .unwrap();
+        let cj = serde_json::json!({"oauthAccount": {"accountUuid": acc,
+            "organizationUuid": format!("org-{acc}")}});
+        std::fs::write(dir.join(".claude.json"), cj.to_string()).unwrap();
+    }
+
+    /// A transcript line of a response at `at`.
+    fn response_at(at: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"{at}","message":{{"id":"m-{at}","model":"claude-opus-5-5","content":[],"usage":{{"input_tokens":1,"output_tokens":1}}}}}}"#
+        )
+    }
+
+    fn week_input(transcript: &Path, pct: f64) -> input::Input {
+        parse_input(&format!(
+            r#"{{"session_id":"s1","transcript_path":{},"rate_limits":{{"seven_day":{{"used_percentage":{pct},"resets_at":1795960000}}}}}}"#,
+            serde_json::Value::String(transcript.display().to_string())
+        ))
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+    }
+
+    const OWNER_OLD: &str = r#"{"type":"session-owner","accountUuid":"old","organizationUuid":"org-old","sessionId":"s1"}"#;
+
+    /// Seen on Claude Code 2.1.337: a `/login` in a running session, which the vault did not
+    /// make. The session's requests go out under the new login, its `session-owner` records keep
+    /// naming the account it started with, and the vault records no switch. The login names its
+    /// account: a response after the login file was written is the login's, one from before it
+    /// (an idle session repeating its last line) still the owner's.
+    #[test]
+    fn after_a_login_the_vault_did_not_make_a_reading_is_the_logins_not_the_stale_owners() {
+        let t = tempfile::tempdir().unwrap();
+        let (data, home) = (t.path().join("data"), t.path().join("home"));
+        let vault = data.join("vault");
+        let dir = home.join(".claude-work");
+        named_login(&dir, "new", ts("2026-12-05T21:05:19Z"));
+        let transcript = dir.join("s1.jsonl");
+        let file = file_for(&data, &dir);
+        let booked = || {
+            let r = read(&file).unwrap();
+            (r.account.as_str().to_string(), r.seven_day.unwrap().0)
+        };
+        let now = ts("2026-12-05T23:30:00Z");
+
+        // The session's last response came before the login: its owner's numbers.
+        append(
+            &transcript,
+            &format!("{OWNER_OLD}\n{}\n", response_at("2026-12-05T20:58:37Z")),
+        );
+        record(
+            &week_input(&transcript, 74.0),
+            &data,
+            &vault,
+            &home,
+            &dir,
+            now,
+        );
+        assert_eq!(booked(), ("old/org-old".to_string(), 74.0));
+
+        // It answers under the new login while its owner record still says `old`.
+        append(
+            &transcript,
+            &format!("{OWNER_OLD}\n{}\n", response_at("2026-12-05T23:27:33Z")),
+        );
+        record(
+            &week_input(&transcript, 23.0),
+            &data,
+            &vault,
+            &home,
+            &dir,
+            now,
+        );
+        assert_eq!(booked(), ("new/org-new".to_string(), 23.0));
+    }
+
+    /// A reading an older swarmy booked to the stale owner is booked again to the login's
+    /// account at the next line, though the numbers did not move; once it is the login's, the
+    /// same numbers write nothing again.
+    #[test]
+    fn a_kept_reading_of_another_account_than_the_logins_is_booked_again_on_the_same_numbers() {
+        let t = tempfile::tempdir().unwrap();
+        let (data, home) = (t.path().join("data"), t.path().join("home"));
+        let vault = data.join("vault");
+        let dir = home.join(".claude-work");
+        named_login(&dir, "new", ts("2026-12-05T21:05:19Z"));
+        let transcript = dir.join("s1.jsonl");
+        let file = file_for(&data, &dir);
+        let stale = reading::LiveLimits {
+            v: reading::VERSION,
+            at: ts("2026-12-05T23:27:33Z"),
+            account: crate::core::ids::AccountId::new("old/org-old"),
+            config_dir: dir.display().to_string(),
+            session_id: Some("s1".into()),
+            five_hour: None,
+            seven_day: Some((
+                23.0,
+                chrono::DateTime::from_timestamp(1_795_960_000, 0).unwrap(),
+            )),
+        };
+        write(&file, &stale).unwrap();
+        append(
+            &transcript,
+            &format!("{OWNER_OLD}\n{}\n", response_at("2026-12-05T23:40:00Z")),
+        );
+        let now = ts("2026-12-05T23:41:00Z");
+        record(
+            &week_input(&transcript, 23.0),
+            &data,
+            &vault,
+            &home,
+            &dir,
+            now,
+        );
+        let r = read(&file).unwrap();
+        assert_eq!(
+            (r.account.as_str(), r.seven_day.unwrap().0, r.at),
+            ("new/org-new", 23.0, ts("2026-12-05T23:40:00Z"))
+        );
+        let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+        record(
+            &week_input(&transcript, 23.0),
+            &data,
+            &vault,
+            &home,
+            &dir,
+            now + chrono::Duration::minutes(5),
+        );
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), stamp);
+    }
+
+    /// The login's file written after the response (Claude Code refreshed the token, or another
+    /// login came in) says nothing about that response: the owner keeps it, and a refresh of the
+    /// owner's own login changes nothing either.
+    #[test]
+    fn a_login_file_written_after_the_response_leaves_the_response_to_its_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let (data, home) = (t.path().join("data"), t.path().join("home"));
+        let vault = data.join("vault");
+        let dir = home.join(".claude-work");
+        let transcript = dir.join("s1.jsonl");
+        let file = file_for(&data, &dir);
+        named_login(&dir, "new", ts("2026-12-06T05:01:19Z"));
+        append(
+            &transcript,
+            &format!("{OWNER_OLD}\n{}\n", response_at("2026-12-06T04:00:00Z")),
+        );
+        let now = ts("2026-12-06T05:02:00Z");
+        record(
+            &week_input(&transcript, 30.0),
+            &data,
+            &vault,
+            &home,
+            &dir,
+            now,
+        );
+        assert_eq!(read(&file).unwrap().account.as_str(), "old/org-old");
+
+        // The owner's own login, refreshed after the response: still the owner's.
+        named_login(&dir, "old", ts("2026-12-06T05:01:30Z"));
+        record(
+            &week_input(&transcript, 31.0),
+            &data,
+            &vault,
+            &home,
+            &dir,
+            now,
+        );
+        assert_eq!(read(&file).unwrap().account.as_str(), "old/org-old");
+    }
+
+    /// After a vault switch to a login whose profile the vault had not saved, `.claude.json`
+    /// still names the previous account and the numbers used to go nowhere. A login that names
+    /// its account says whose they are.
+    #[test]
+    fn after_a_vault_switch_a_login_that_names_its_account_books_the_numbers_before_the_profile() {
+        let t = tempfile::tempdir().unwrap();
+        let (data, home) = (t.path().join("data"), t.path().join("home"));
+        let vault = data.join("vault");
+        let (work_dir, spare_dir) = (home.join(".claude-work"), home.join(".claude-spare"));
+        let long_ago = Utc::now() - chrono::Duration::days(1);
+        named_login(&work_dir, "a", long_ago);
+        named_login(&spare_dir, "b", long_ago);
+        let seat = |label: &str, dir: &Path| {
+            crate::claude::seats::Seat::new(
+                label,
+                dir.to_path_buf(),
+                dir.join(".claude.json"),
+                false,
+            )
+        };
+        let (work, spare) = (seat("work", &work_dir), seat("spare", &spare_dir));
+        let mut v = crate::vault::Vault::open(&vault).unwrap();
+        v.edit(|tx| tx.capture(&work, Some("a"))).unwrap();
+        // b is saved without its profile: after the switch, nobody vouches for work's profile.
+        std::fs::write(spare_dir.join(".claude.json"), "{}").unwrap();
+        v.edit(|tx| tx.capture(&spare, Some("b"))).unwrap();
+        v.edit(|tx| tx.switch(&work, "b")).unwrap();
+        let sw = crate::vault::last_switch(&vault, &work.id)
+            .unwrap()
+            .unwrap();
+        assert!(!sw.account_known, "the profile still names a");
+
+        let transcript = work_dir.join("s1.jsonl");
+        let owner = r#"{"type":"session-owner","accountUuid":"a","organizationUuid":"org-a","sessionId":"s1"}"#;
+        let after = (Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        append(&transcript, &format!("{owner}\n{}\n", response_at(&after)));
+        record(
+            &week_input(&transcript, 12.0),
+            &data,
+            &vault,
+            &home,
+            &work_dir,
+            Utc::now() + chrono::Duration::minutes(1),
+        );
+        let r = read(&file_for(&data, &work_dir)).unwrap();
+        assert_eq!(
+            (r.account.as_str(), r.seven_day.unwrap().0),
+            ("b/org-b", 12.0)
+        );
     }
 }

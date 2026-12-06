@@ -109,7 +109,8 @@ pub struct SeatState {
     pub account_uuid: Option<String>,
     /// The login changed after the profile was read: the account behind it is not known yet.
     pub unverified_since: Option<DateTime<Utc>>,
-    /// When the vault last switched this seat's login.
+    /// When the seat's account last changed: the vault's switch, or a login of another account
+    /// it did not make, dated by its credentials file (`seats::changed_at`).
     pub switched_at: Option<DateTime<Utc>>,
     /// The saved login that holds exactly these tokens.
     pub saved_as: Option<String>,
@@ -257,7 +258,8 @@ pub fn read_seat(seat: &Seat) -> anyhow::Result<SeatLogin> {
 
 /// The index as a reader sees it: labels an older version duplicated are told apart the way the
 /// next change will save them (`VaultTx::begin`), so a label never names two logins.
-/// The vault's last switch of a seat, as `logins.json` last recorded it.
+/// The last change of a seat's account, as `logins.json` last recorded it: the vault's switch, or
+/// a login of another account the vault saw come in (a `/login`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LastSwitch {
     pub at: DateTime<Utc>,
@@ -267,9 +269,9 @@ pub struct LastSwitch {
     pub account_known: bool,
 }
 
-/// When the vault last switched `seat`'s login (kept while the seat holds that login, rotated or
-/// not): one read of `logins.json`, no lock and no write, for `swarmy statusline`. None when the
-/// vault never switched it (or there is no vault).
+/// When `seat`'s account last changed (kept while it holds that account, through refreshes and
+/// rotations): one read of `logins.json`, no lock and no write, for `swarmy statusline` and
+/// `swarmy guard`. None when the vault never saw it change (or there is no vault).
 pub fn last_switch(dir: &Path, seat: &SeatId) -> anyhow::Result<Option<LastSwitch>> {
     let (index, _) = read_index(dir)?;
     Ok(index.seats.get(seat).and_then(|seen| {

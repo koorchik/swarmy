@@ -2,12 +2,14 @@
 //! (`observe`), keeping the saved copy of a mounted login current (`sync_seat`), and telling a
 //! rotated refresh token of the same grant from another login (`is_rotation`).
 
+use chrono::{DateTime, Utc};
+
 use super::logins::SeatSeen;
 use super::{Login, SeatLogin, SeatState, VaultTx, read_seat};
 use crate::claude::credentials::{LoginMeta, Secret};
 use crate::claude::seats::{Seat, SeatId};
 use crate::core::harness::Harness;
-use crate::core::ids::LoginId;
+use crate::core::ids::{AccountId, LoginId};
 
 /// Refresh tokens are issued for 30 days: a token issued after the profile was read means a new
 /// login the profile does not describe yet.
@@ -69,21 +71,21 @@ impl VaultTx<'_> {
             }
             Some(p) => p.unverified_since.filter(|_| profile_at <= p.profile_at),
         };
-        // The switch stays this seat's while it holds the login the vault put there, rotated or
-        // not (`sync_seat` follows a rotation before this runs); another login ends it.
-        let followed = self
-            .index
-            .logins
-            .iter()
-            .any(|l| l.is_in(&seat.id) && l.meta.fingerprint == fp);
+        // The account the seat holds, when known: the verified profile's, else the one its login
+        // names itself.
+        let known = account
+            .clone()
+            .filter(|_| unverified_since.is_none())
+            .or_else(|| meta.account.clone());
         let switched_at = prev
             .as_ref()
-            .filter(|p| p.fingerprint == fp || followed)
-            .and_then(|p| p.switched_at);
+            .and_then(|p| changed_at(p, known.as_deref(), s.written_at, self.now));
         let seen = SeatSeen {
             label: seat.label.clone(),
             fingerprint: fp.clone(),
-            account_uuid: account.clone(),
+            // The last account known: while the new login's is not, the one before it (a switch
+            // to a login without a saved profile records none, so confirming it is no change).
+            account_uuid: known.or_else(|| prev.as_ref().and_then(|p| p.account_uuid.clone())),
             profile_at: if unverified_since.is_some() {
                 prev.as_ref().and_then(|p| p.profile_at).or(profile_at)
             } else {
@@ -336,6 +338,37 @@ impl VaultTx<'_> {
 /// A fresh access token is valid for hours; one that expires within this margin of being
 /// written was not just issued by Claude Code (a copied or restored file).
 const FRESH_ACCESS_MINUTES: i64 = 30;
+
+/// When the seat's account last changed, given what was seen there before (`prev`) and the
+/// account it holds now, when known (`known`). A vault switch dates itself (`switch.rs`); a change
+/// the vault did not make (a `/login`, a login copied in) is dated by when the credentials file
+/// was written: never before the change, since the file holds the new login, and stable however
+/// often a read path looks without saving. It is not earlier than what the vault knew of the
+/// login before it (its profile, its switch: a backup restored with an old mtime), nor later
+/// than now.
+///
+/// The same account under another grant (Claude Code rotating the refresh token of a login the
+/// vault has not saved, a `/login` to the same account) is no change, and neither is a login
+/// whose account is not known yet: its date comes once it is (the previous account stays
+/// recorded until then).
+fn changed_at(
+    prev: &SeatSeen,
+    known: Option<&str>,
+    written_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let changed = prev
+        .account_uuid
+        .as_deref()
+        .zip(known)
+        .is_some_and(|(was, is)| !AccountId::new(was).same_account(&AccountId::new(is)));
+    if !changed {
+        return prev.switched_at;
+    }
+    let floor = prev.profile_at.max(prev.switched_at);
+    let at = written_at.unwrap_or(now);
+    Some(floor.map_or(at, |f| at.max(f)).min(now))
+}
 
 /// Claude Code writes `refreshTokenExpiresAt` as its own clock plus the seconds the server says
 /// are left, so the same grant's expiry moves by a second or so with each refresh (seen: 1.2 s

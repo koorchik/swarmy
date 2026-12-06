@@ -52,12 +52,16 @@ pub(super) struct SeatSeen {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) label: String,
     pub(super) fingerprint: String,
+    /// The last account known to be in the seat: its verified profile's or the one its login
+    /// names; while a new login's is not known yet, still the one before it.
     pub(super) account_uuid: Option<String>,
     pub(super) profile_at: Option<DateTime<Utc>>,
     /// The refresh token changed and Claude Code has not re-read the profile since.
     pub(super) unverified_since: Option<DateTime<Utc>>,
-    /// When the vault last switched this seat to another login: a cached utilization reading
-    /// older than this without its own `organizationUuid` may belong to the previous org.
+    /// When the seat's account last changed: the vault's switch to another login, or a login of
+    /// another account the vault did not make, dated by its credentials file. A cached
+    /// utilization reading older than this without its own `organizationUuid` may belong to the
+    /// previous org; a session's `session-owner` records from before it go stale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) switched_at: Option<DateTime<Utc>>,
 }

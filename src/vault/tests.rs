@@ -1116,8 +1116,8 @@ fn a_rotated_refresh_token_keeps_the_login() -> anyhow::Result<()> {
 
 /// Seen on Claude Code 2.1.332: right after a switch, the running Claude Code refreshes the new
 /// grant and rotates its refresh token. The seat still holds the login the vault put there, so
-/// the switch stays dated (the index and the status line date the login change by it); another
-/// login signed in there ends it.
+/// the switch stays dated (the index and the status line date the login change by it); a login
+/// of another account signed in there dates its own change once its account is known.
 #[test]
 fn a_switch_stays_dated_across_a_rotation_of_its_login() -> anyhow::Result<()> {
     let t = tempfile::tempdir()?;
@@ -1157,10 +1157,191 @@ fn a_switch_stays_dated_across_a_rotation_of_its_login() -> anyhow::Result<()> {
         switched
     );
 
-    // A `/login` of someone else: not the vault's login, no switch of the vault's any more.
+    // A `/login` of someone else whose profile Claude Code has not read yet: whose login it is
+    // is not known, so nothing is dated yet.
     write_seat(&work, "r-carol", "carol")?;
+    let login_written = file_time(&work.credentials_file())?;
     let states = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?;
-    assert_eq!(states[&work.id].switched_at, None, "{:?}", states[&work.id]);
+    assert!(
+        states[&work.id].unverified_since.is_some(),
+        "{:?}",
+        states[&work.id]
+    );
+    assert_eq!(
+        states[&work.id].switched_at, switched,
+        "{:?}",
+        states[&work.id]
+    );
+    // Claude Code reads carol's profile: the change is dated when her login was written.
+    let mut cj = read_json(&work.claude_json)?;
+    cj["oauthAccount"]["profileFetchedAt"] = json!(Utc::now().timestamp_millis());
+    std::fs::write(&work.claude_json, cj.to_string())?;
+    let states = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?;
+    let st = &states[&work.id];
+    assert_eq!(st.account_uuid.as_deref(), Some("carol"), "{st:?}");
+    assert_eq!(st.switched_at, Some(login_written), "{st:?}");
+    Ok(())
+}
+
+/// When a file was last written, as `read_seat` sees it.
+fn file_time(p: &Path) -> anyhow::Result<chrono::DateTime<Utc>> {
+    Ok(std::fs::metadata(p)?.modified()?.into())
+}
+
+fn set_file_time(p: &Path, t: chrono::DateTime<Utc>) -> anyhow::Result<()> {
+    std::fs::File::options()
+        .write(true)
+        .open(p)?
+        .set_modified(t.into())?;
+    Ok(())
+}
+
+/// The login a seat holds, naming its account the way recent Claude Code writes it, and the
+/// profile Claude Code read for it at `profile_at`.
+fn write_named_seat(
+    s: &Seat,
+    refresh: &str,
+    account: &str,
+    profile_at: chrono::DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let creds = json!({"claudeAiOauth": {"accessToken": format!("acc-{refresh}"),
+        "refreshToken": refresh,
+        "expiresAt": (Utc::now() + chrono::Duration::hours(8)).timestamp_millis(),
+        "refreshTokenExpiresAt": (Utc::now() + chrono::Duration::days(30)).timestamp_millis(),
+        "accountUuid": account, "organizationUuid": format!("org-{account}")}});
+    std::fs::write(s.credentials_file(), creds.to_string())?;
+    let cj = json!({"oauthAccount": {"accountUuid": account,
+        "organizationUuid": format!("org-{account}"),
+        "emailAddress": format!("{account}@example.com"),
+        "profileFetchedAt": profile_at.timestamp_millis()}});
+    std::fs::write(&s.claude_json, cj.to_string())?;
+    Ok(())
+}
+
+/// Seen on Claude Code 2.1.337: a `/login` of another account in a seat, not through the vault.
+/// Its running sessions go on writing `session-owner` records of the account they started
+/// with, and the vault recorded no switch, so the status line booked the new login's limits to
+/// the old account. The change is dated like a switch: when the new login's file was written,
+/// the same on every look (saved or read-only), and kept across its refreshes.
+#[test]
+fn a_login_of_another_account_the_vault_did_not_make_is_dated_by_its_file() -> anyhow::Result<()> {
+    let t = tempfile::tempdir()?;
+    let work = seat(t.path(), "work")?;
+    let t0 = Utc::now() - chrono::Duration::hours(3);
+    write_named_seat(&work, "r-alice", "alice", t0)?;
+    let mut v = Vault::open(&t.path().join("vault"))?;
+    v.edit(|tx| tx.capture(&work, Some("alice")))?;
+    let st = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?[&work.id].clone();
+    assert_eq!(st.switched_at, None, "never switched: {st:?}");
+
+    // `/login` as bob an hour ago; the dashboard looks now.
+    let login = Utc::now() - chrono::Duration::hours(1);
+    write_named_seat(&work, "r-bob", "bob", login)?;
+    set_file_time(&work.credentials_file(), login)?;
+    let login = file_time(&work.credentials_file())?;
+    // A read path that saves nothing sees the same date, look after look.
+    for _ in 0..2 {
+        let st = &v.seat_states(std::slice::from_ref(&work))?[&work.id];
+        assert_eq!(st.switched_at, Some(login), "{st:?}");
+    }
+    let st = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?[&work.id].clone();
+    assert_eq!(st.account_uuid.as_deref(), Some("bob/org-bob"), "{st:?}");
+    assert_eq!(st.switched_at, Some(login), "{st:?}");
+    // What the status line and the guard read: the change, the account known.
+    let sw = super::last_switch(&t.path().join("vault"), &work.id)?.unwrap();
+    assert_eq!((sw.at, sw.account_known), (login, true));
+
+    // Claude Code refreshes bob's unsaved login (a new refresh token, the same account): the
+    // date stays, though the file is newer.
+    write_named_seat(&work, "r-bob-2", "bob", Utc::now())?;
+    let st = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?[&work.id].clone();
+    assert_eq!(
+        st.switched_at,
+        Some(login),
+        "a refresh is no change: {st:?}"
+    );
+    // Saving bob's login changes nothing either.
+    v.edit(|tx| tx.capture(&work, Some("bob")))?;
+    let st = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?[&work.id].clone();
+    assert_eq!(st.switched_at, Some(login), "{st:?}");
+    // Nor does a `/login` to the same account.
+    write_named_seat(&work, "r-bob-again", "bob", Utc::now())?;
+    let st = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?[&work.id].clone();
+    assert_eq!(st.switched_at, Some(login), "{st:?}");
+    Ok(())
+}
+
+/// A login that names its account is dated at once, before Claude Code reads its profile; one
+/// restored from a backup that kept an old mtime is not dated before the login it replaced was
+/// known to be there.
+#[test]
+fn a_login_change_is_dated_by_the_grant_and_never_before_the_previous_login() -> anyhow::Result<()>
+{
+    let t = tempfile::tempdir()?;
+    let work = seat(t.path(), "work")?;
+    let profile = Utc::now() - chrono::Duration::hours(2);
+    write_named_seat(&work, "r-alice", "alice", profile)?;
+    let mut v = Vault::open(&t.path().join("vault"))?;
+    v.edit(|tx| tx.capture(&work, Some("alice")))?;
+    v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?;
+
+    // carol's login comes in from a backup written long ago; the profile still says alice.
+    write_named_seat(&work, "r-carol", "carol", Utc::now())?;
+    let mut cj = read_json(&work.claude_json)?;
+    cj["oauthAccount"] = json!({"accountUuid": "alice", "organizationUuid": "org-alice",
+        "profileFetchedAt": profile.timestamp_millis()});
+    std::fs::write(&work.claude_json, cj.to_string())?;
+    set_file_time(
+        &work.credentials_file(),
+        Utc::now() - chrono::Duration::days(40),
+    )?;
+    let st = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?[&work.id].clone();
+    assert!(
+        st.unverified_since.is_some(),
+        "the profile is alice's: {st:?}"
+    );
+    let at = st.switched_at.expect("the grant names carol");
+    assert_eq!(
+        at.timestamp_millis(),
+        profile.timestamp_millis(),
+        "not before alice's profile was read"
+    );
+    // Claude Code reads carol's profile: the same change, the same date.
+    write_named_seat(&work, "r-carol", "carol", Utc::now())?;
+    let st = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?[&work.id].clone();
+    assert_eq!(st.switched_at, Some(at), "{st:?}");
+    Ok(())
+}
+
+/// A switch to a login saved without its profile leaves the seat's account unknown until Claude
+/// Code reads the profile; that it was the login the vault put there is no new change, so the
+/// switch keeps its date.
+#[test]
+fn confirming_a_switched_login_keeps_the_switch_date() -> anyhow::Result<()> {
+    let t = tempfile::tempdir()?;
+    let work = seat(t.path(), "work")?;
+    let spare = seat(t.path(), "spare")?;
+    write_seat(&work, "r-alice", "alice")?;
+    write_seat(&spare, "r-bob", "bob")?;
+    std::fs::write(&spare.claude_json, "{}")?;
+    let mut v = Vault::open(&t.path().join("vault"))?;
+    v.edit(|tx| tx.capture(&work, Some("alice")))?;
+    v.edit(|tx| tx.capture(&spare, Some("bob")))?;
+    v.edit(|tx| tx.switch(&work, "bob"))?;
+    let st = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?[&work.id].clone();
+    assert!(st.unverified_since.is_some(), "{st:?}");
+    let switched = st.switched_at.expect("switched");
+    // Claude Code reads bob's profile, after refreshing his token.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let creds = json!({"claudeAiOauth": {"accessToken": "acc-r-bob", "refreshToken": "r-bob",
+        "expiresAt": (Utc::now() + chrono::Duration::hours(8)).timestamp_millis()}});
+    std::fs::write(work.credentials_file(), creds.to_string())?;
+    let cj = json!({"oauthAccount": {"accountUuid": "bob", "emailAddress": "bob@example.com",
+        "profileFetchedAt": Utc::now().timestamp_millis()}});
+    std::fs::write(&work.claude_json, cj.to_string())?;
+    let st = v.edit(|tx| tx.seat_states(std::slice::from_ref(&work)))?[&work.id].clone();
+    assert_eq!(st.account_uuid.as_deref(), Some("bob"), "{st:?}");
+    assert_eq!(st.switched_at, Some(switched), "{st:?}");
     Ok(())
 }
 

@@ -25,7 +25,7 @@ use serde_json::json;
 
 use crate::config::{Config, Dirs};
 use crate::core::guard::{Crossing, Lines, State};
-use crate::core::ids::{AccountId, SeatId};
+use crate::core::ids::AccountId;
 use crate::core::limits::{Reading, WindowKind};
 use crate::core::units::Pct;
 use crate::statusline::reading;
@@ -88,19 +88,19 @@ pub fn run(dirs: &Dirs, config: &Config, stdin: &str, now: DateTime<Utc>, bypass
     if bypass || !config.guard.is_set() {
         return Answer::Go;
     }
-    let seat = crate::claude::seats::seat_id(&crate::statusline::current_config_dir(&dirs.home));
-    decide(dirs, config, &seat, &input::parse(stdin), now)
+    let dir = crate::statusline::current_config_dir(&dirs.home);
+    decide(dirs, config, &dir, &input::parse(stdin), now)
 }
 
-/// The answer for a call in `seat`.
+/// The answer for a call in the seat of config dir `dir`.
 pub fn decide(
     dirs: &Dirs,
     config: &Config,
-    seat: &SeatId,
+    dir: &Path,
     input: &HookInput,
     now: DateTime<Utc>,
 ) -> Answer {
-    let Some((account, readings)) = seat_readings(&dirs.data, &dirs.vault_dir(), seat) else {
+    let Some((account, readings)) = seat_readings(&dirs.data, &dirs.vault_dir(), dir) else {
         return Answer::Go;
     };
     let vault = dirs.vault_dir();
@@ -187,11 +187,18 @@ pub fn decide(
 
 /// The account a seat's last status-line reading names, and that account's newest reading of
 /// each window from every seat's file (seats on one account share its limit). None when the
-/// seat has no reading, or the vault switched its login after it: those numbers are another
-/// account's, and the next response brings the new one's.
-fn seat_readings(data: &Path, vault: &Path, seat: &SeatId) -> Option<(AccountId, Vec<Reading>)> {
+/// seat has no reading, the vault switched its login after it, or the seat's login names another
+/// account (a `/login` since, or a reading an older swarmy booked to a session's stale owner):
+/// those numbers are another account's, and the next response brings the login's.
+fn seat_readings(data: &Path, vault: &Path, dir: &Path) -> Option<(AccountId, Vec<Reading>)> {
+    let seat = &crate::claude::seats::seat_id(dir);
     let own_file = reading::file_of(data, seat);
     let own = reading::read(&own_file)?;
+    if crate::claude::credentials::grant_account(dir)
+        .is_some_and(|g| !own.account.same_account(&g.account))
+    {
+        return None;
+    }
     match crate::vault::last_switch(vault, seat) {
         Ok(Some(sw)) if sw.at > own.at => return None,
         Ok(_) => {}
