@@ -7,6 +7,9 @@ release workflow takes a release's notes from its section here.
 
 - Fixed: `swarmy demo` showed a blank terminal for about 3 seconds (8 in a fresh container)
   while it built its made-up world; it draws in a fraction of a second now.
+- Added: an install check (`.github/workflows/install-check.yml`, `tools/install-smoke.sh`)
+  installs each release every way the Quick start names, on macOS, Windows and Linux (arm64,
+  32-bit ARM), and runs the result.
 
 ## v0.2.13
 

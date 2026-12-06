@@ -149,6 +149,7 @@ logins. Users run it in a spare terminal, mostly on laptops.
 | `tools/record-readme.sh` | regenerates `docs/img/*` |
 | `tools/prices-from-litellm.py` | compares the built-in prices with LiteLLM's list (run by hand; swarmy stays offline) |
 | `tools/perf.sh` | the battery budget measured on `swarmy demo --wall`, fails above it |
+| `tools/install-smoke.sh` | an installed swarmy run on an empty home (version, doctor, man, completions, the demo drawn in a pseudo-terminal); `.github/workflows/install-check.yml` installs each release every way README names and runs it |
 | `tools/dist.sh`, `tools/release-local.sh` | release steps shared with `.github/workflows/release.yml`; the local Linux + Windows build into `dist/` |
 | `packaging/` | Homebrew formula template (`homebrew/swarmy.rb`) and the release / tap / signing notes (`README.md`) |
 

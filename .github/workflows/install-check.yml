@@ -1,0 +1,155 @@
+name: Install check
+
+# Every way of installing a release that README's Quick start names, each on a clean runner or
+# container, with tools/install-smoke.sh on the result. Runs after each release and by hand.
+# The Linux x86_64 ways are covered the same way by running containers locally.
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS (${{ matrix.way }})
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        way: [homebrew, script, binstall, mise]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install
+        run: |
+          case "${{ matrix.way }}" in
+          homebrew) brew install koorchik/tap/swarmy; echo "BIN=$(brew --prefix)/bin/swarmy" >>"$GITHUB_ENV" ;;
+          script) curl -fsSL https://raw.githubusercontent.com/koorchik/swarmy/main/install.sh | sh
+                  echo "BIN=$HOME/.local/bin/swarmy" >>"$GITHUB_ENV" ;;
+          binstall) brew install cargo-binstall && cargo binstall -y swarmy
+                    echo "BIN=$HOME/.cargo/bin/swarmy" >>"$GITHUB_ENV" ;;
+          mise) brew install mise && mise use -g github:koorchik/swarmy
+                echo "BIN=$(mise which swarmy)" >>"$GITHUB_ENV" ;;
+          esac
+      - name: Signed with a Developer ID
+        run: |
+          real=$(readlink -f "$BIN" 2>/dev/null || echo "$BIN")
+          codesign --verify --strict --verbose=2 "$real"
+          codesign -dvv "$real" 2>&1 | grep -E "^Authority=Developer ID Application"
+          # A bare command-line binary carries no stapled ticket; Gatekeeper's view, for the log.
+          spctl --assess --type execute --verbose=2 "$real" || true
+          lipo -archs "$real"
+      - name: Smoke
+        run: tools/install-smoke.sh "$BIN"
+      - name: The Intel half, through Rosetta
+        run: |
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then arch -x86_64 "$BIN" --version
+          else echo "no Rosetta on this runner: skipped"; fi
+
+  windows:
+    name: Windows (${{ matrix.way }})
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        way: [zip, binstall]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Install
+        run: |
+          if ("${{ matrix.way }}" -eq "zip") {
+            # The redirect of /releases/latest names the tag, as install.sh reads it.
+            $url = curl.exe -fsSLI -o NUL -w '%{url_effective}' https://github.com/koorchik/swarmy/releases/latest
+            $tag = $url -replace '.*/v', ''
+            if (-not $tag -or $tag -eq $url) { throw "no latest release in '$url'" }
+            $name = "swarmy-$tag-x86_64-pc-windows-msvc"
+            $base = "https://github.com/koorchik/swarmy/releases/download/v$tag"
+            Invoke-WebRequest -UseBasicParsing "$base/$name.zip" -OutFile "$name.zip"
+            Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS" -OutFile SHA256SUMS
+            $want = (Select-String -Path SHA256SUMS -Pattern "$name.zip").Line.Split(' ')[0]
+            $got = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+            if ($want -ne $got) { throw "checksum mismatch: $want vs $got" }
+            Expand-Archive "$name.zip" -DestinationPath out
+            $exe = (Get-ChildItem out -Recurse -Filter swarmy.exe | Select-Object -First 1).FullName
+          } else {
+            Set-ExecutionPolicy Unrestricted -Scope Process
+            iex (iwr "https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.ps1").Content
+            cargo binstall -y swarmy
+            $exe = (Get-Command swarmy).Source
+          }
+          "BIN=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Smoke
+        run: |
+          & $env:BIN --version
+          if ($LASTEXITCODE) { throw "version" }
+          # Nothing of the runner's own: swarmy's dirs in a temporary place, no other seats.
+          $h = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP swarmy)).FullName
+          $env:SWARMY_ISOLATED = "1"; $env:SWARMY_DATA_DIR = "$h\data"; $env:SWARMY_CONFIG_DIR = "$h\cfg"
+          & $env:BIN doctor
+          if ($LASTEXITCODE) { throw "doctor" }
+          & $env:BIN completions powershell | Out-Null
+          if ($LASTEXITCODE) { throw "completions" }
+          & $env:BIN man | Out-Null
+          if ($LASTEXITCODE) { throw "man" }
+
+  linux-arm64:
+    name: Linux arm64 (${{ matrix.way }})
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        way: [script, deb]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install
+        run: |
+          if [ "${{ matrix.way }}" = script ]; then
+            curl -fsSL https://raw.githubusercontent.com/koorchik/swarmy/main/install.sh | sh
+            echo "BIN=$HOME/.local/bin/swarmy" >>"$GITHUB_ENV"
+          else
+            v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/koorchik/swarmy/releases/latest); v=${v##*/v}
+            curl -fsSLO "https://github.com/koorchik/swarmy/releases/download/v$v/swarmy_${v}-1_arm64.deb"
+            sudo apt-get install -y "./swarmy_${v}-1_arm64.deb"
+            echo "BIN=/usr/bin/swarmy" >>"$GITHUB_ENV"
+          fi
+      - name: Smoke
+        run: tools/install-smoke.sh "$BIN"
+
+  linux-arm32:
+    name: Linux 32-bit ARM, emulated (${{ matrix.case }})
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - case: armv7 script
+            platform: linux/arm/v7
+            image: debian:stable-slim
+            install: apt-get -qq update && apt-get -qq install -y curl ca-certificates >/dev/null && curl -fsSL https://raw.githubusercontent.com/koorchik/swarmy/main/install.sh | sh && /smoke.sh $HOME/.local/bin/swarmy
+          - case: armhf deb
+            platform: linux/arm/v7
+            image: debian:stable-slim
+            install: apt-get -qq update && apt-get -qq install -y curl ca-certificates >/dev/null && v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/koorchik/swarmy/releases/latest) && v=${v##*/v} && cd /tmp && curl -fsSLO https://github.com/koorchik/swarmy/releases/download/v$v/swarmy_${v}-1_armhf.deb && apt-get install -y ./swarmy_${v}-1_armhf.deb && /smoke.sh swarmy
+          - case: armv6 (Pi Zero) archive
+            platform: linux/arm/v6
+            image: alpine:latest
+            install: apk add -q curl util-linux-misc coreutils && v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/koorchik/swarmy/releases/latest) && v=${v##*/v} && cd /tmp && curl -fsSLO https://github.com/koorchik/swarmy/releases/download/v$v/swarmy-$v-arm-unknown-linux-musleabihf.tar.gz && tar xzf swarmy-*.tar.gz && QEMU_CPU=arm1176 /smoke.sh /tmp/swarmy-$v-arm-unknown-linux-musleabihf/swarmy
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Emulation
+        run: docker run --privileged --rm tonistiigi/binfmt --install arm
+      - name: Install and smoke
+        env:
+          INSTALL: ${{ matrix.install }}
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} -v "$PWD/tools/install-smoke.sh:/smoke.sh:ro" \
+            ${{ matrix.image }} sh -c "$INSTALL"
