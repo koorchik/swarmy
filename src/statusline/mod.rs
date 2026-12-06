@@ -628,8 +628,9 @@ mod tests {
         let vault = data.join("vault");
         let dir = home.join(".claude-work");
         let transcript = dir.join("s1.jsonl");
-        let file = file_for(&data, &dir);
         named_login(&dir, "new", ts("2026-12-06T05:01:19Z"));
+        // After the dir exists: a seat's id is its canonical path (`/private/var` on macOS).
+        let file = file_for(&data, &dir);
         append(
             &transcript,
             &format!("{OWNER_OLD}\n{}\n", response_at("2026-12-06T04:00:00Z")),
