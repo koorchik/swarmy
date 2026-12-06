@@ -1039,7 +1039,7 @@ Where the code differs from the text above, and why.
   +161 KB/day estimated, ≈ 206 MB in 12 months; after `swarmy compact`, 201k requests of detail,
   21k rollup rows ≈ 1.4 MB.
 
-**After the third architecture review (`BACKEND_REVIEW_RESULTS.md`, H3, M1–M4, L1, L7).**
+**After the third architecture review (`docs/design/backend-review-2026-11-23.md`, H3, M1–M4, L1, L7).**
 - **A response is skipped or written whole** (`write::write_file`). Claude Code writes one
   response as several records, one per content block, each with its own time; the raw row keeps
   the first one's, and the compactor rolls the response up by it. A file read again from its

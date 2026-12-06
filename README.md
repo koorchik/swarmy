@@ -143,7 +143,7 @@ Pick your system; the first line is the one we recommend. Every way installs the
 | **Install script** (recommended) | `curl -fsSL https://raw.githubusercontent.com/koorchik/swarmy/main/install.sh \| sh` | run the same line again |
 | Homebrew | `brew install koorchik/tap/swarmy` | `brew upgrade swarmy`, or with everything on `brew upgrade` |
 | Debian, Ubuntu, Raspberry Pi OS | the `.deb` from [Releases], then `sudo apt install ./swarmy_*.deb` | the new `.deb`, installed the same way |
-| Fedora, RHEL, openSUSE | the `.rpm` from [Releases], then `sudo dnf install ./swarmy-*.rpm` | the new `.rpm`, installed the same way |
+| Fedora, RHEL, openSUSE | the `.rpm` from [Releases], then `sudo dnf install ./swarmy-*.rpm` (openSUSE: `sudo zypper install --allow-unsigned-rpm ./swarmy-*.rpm`) | the new `.rpm`, installed the same way |
 | cargo binstall | `cargo binstall swarmy` | `cargo binstall swarmy` again |
 | cargo, from source | `cargo install --locked swarmy` | the same command again |
 | Nix | `nix profile install github:koorchik/swarmy` | `nix profile upgrade swarmy` |
