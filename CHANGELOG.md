@@ -3,6 +3,11 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
+## Unreleased
+
+- Fixed: `swarmy demo` showed a blank terminal for about 3 seconds (8 in a fresh container)
+  while it built its made-up world; it draws in a fraction of a second now.
+
 ## v0.2.13
 
 Limits that follow a `/login` made in a running session.

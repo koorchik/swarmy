@@ -190,15 +190,24 @@ fn append(path: &Path, lines: &[serde_json::Value]) {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    if let Ok(f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     {
-        for l in lines {
-            let _ = writeln!(f, "{l}");
-        }
+        let _ = write_lines(f, lines);
     }
+}
+
+/// One JSON value per line, through a buffer: a `Value` printed straight into a file goes out in
+/// many small writes (a system call each), which made building the demo world take seconds of
+/// blank screen before the first frame.
+fn write_lines(out: impl Write, lines: &[serde_json::Value]) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(out);
+    for l in lines {
+        writeln!(out, "{l}")?;
+    }
+    out.flush()
 }
 
 /// Claude Code's transcript dir of a checkout's project.
@@ -821,4 +830,49 @@ fn write_registry(
         dir.join("sessions").join(format!("{pid}.json")),
         v.to_string(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Counts the writes that reach the file.
+    struct Counting<'a>(&'a mut Vec<u8>, &'a mut usize);
+
+    impl Write for Counting<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            *self.1 += 1;
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The demo world's transcripts go out in a few large writes, not a system call per piece of
+    /// each JSON value: unbuffered, building the world took about 3 s of blank screen on a fast
+    /// machine (6 s in a container) before `swarmy demo` drew anything.
+    #[test]
+    fn transcript_lines_are_written_through_a_buffer() {
+        let t = Utc::now();
+        let lines: Vec<serde_json::Value> = (0..200)
+            .map(|i| assistant(i, t, "claude-opus-5-5", "high", "/w/shop", None, i as usize).0)
+            .collect();
+        let (mut bytes, mut writes) = (Vec::new(), 0);
+        write_lines(Counting(&mut bytes, &mut writes), &lines).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(text.lines().count(), 200);
+        for (line, want) in text.lines().zip(&lines) {
+            assert_eq!(
+                &serde_json::from_str::<serde_json::Value>(line).unwrap(),
+                want
+            );
+        }
+        assert!(
+            writes * 8 * 1024 <= text.len() + 8 * 1024 * 2,
+            "{writes} writes for {} bytes",
+            text.len()
+        );
+    }
 }
