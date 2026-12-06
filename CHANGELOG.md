@@ -3,7 +3,9 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
-## Unreleased
+## v0.2.13
+
+Limits that follow a `/login` made in a running session.
 
 - Fixed: after a `/login` in a running Claude Code session, the status line booked the new
   login's limits to the account the session started with (its `session-owner` records keep
