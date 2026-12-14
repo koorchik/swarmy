@@ -132,7 +132,7 @@ logins. Users run it in a spare terminal, mostly on laptops.
 | `src/fsutil/locks.rs` | which lock files of a dir another process holds (Linux: `/proc/locks`, with the holder's pid; elsewhere a shared-lock probe), for agy and Codex |
 | `src/core/harness.rs`, `src/core/login.rs` | the harnesses and what each supports, which harness wrote a dir (`Harness::detect`, by markers only it writes); a login's secret and non-secret facts per harness (pure) |
 | `src/model/` | the normalized model every reader produces, owned by none: `Seat`, transcript `Event`s and `Chunk`, `TranscriptFile`, `LiveSession`, `Account`, `[[project]]` aliases. agy and Codex never import `claude` |
-| `src/procs.rs`, `src/terminal/` | the OS process table (every harness's processes) and the terminal adapters: finding an agent's pane and jumping there (tmux, Zellij, kitty, WezTerm, iTerm2, Warp) |
+| `src/procs.rs`, `src/terminal/` | the OS process table (every harness's processes) and the terminal adapters: finding an agent's pane and jumping there (tmux, Zellij, kitty, WezTerm, iTerm2, Warp, Ghostty) |
 | `src/claude/` | readers of Claude Code's files: seats discovery, transcripts, registry, `.claude.json`, credentials, projects |
 | `src/index/` | SQLite index (incremental by inode/offset, offsets checked again inside an immediate transaction), schema (in-place `CACHE_STEPS`), queries; `write.rs`: one file's records into the batch transaction; `insights.rs`: efficiency figures (tools, commands, waits, cache, agent types, fleet, conflicts); `prices.rs`: dating Claude Code's prices, repricing; `archive.rs`: rollup columns declared once (`KEYS`, `SUMS`), read plans (a span inside the raw window reads `requests` with the old SQL; one reaching `rolled_until` reads the union with the rollups); `archive_scenarios.rs`: the proof that rolled-up spend reads the same everywhere; `compact.rs`: the compactor (raw rows older than `keep_raw_days` into the rollups, one transaction per 6-hour chunk; giving space back, the one-time `VACUUM`), proved in `compact_scenarios.rs`; `projects.rs`: the cwd → project table, recomputed over raw and rolled-up cwds, never downgraded; `storage.rs`: the index's size, daily samples, last compaction (doctor, SYSTEM); `marks.rs`: read marks, the one rule that keeps a file read again after a compaction from counting rolled-up records twice; `records.rs`: what the index says about its own reading (counts, unreadable files, record types per harness for `doctor`); `scenarios.rs`: scenario tests on synthetic seats; `live.rs`: typed reads for `live` (the connection is private: SQL stays in `index/`). The index reads time from `Index::now` (`set_now` by the dashboard's tick and `Ctx::index`), not the wall clock |
 | `src/live/` | live agent states for the dashboard; `state.rs`: how an agent's state is decided (pure, table-tested) |
@@ -199,9 +199,11 @@ logins. Users run it in a spare terminal, mostly on laptops.
   `agents.woken_at`) finishes the agent.
 - `sessions/<pid>.json` holds live status (`busy`/`idle`/`waiting` + `waitingFor`), tmux pane and
   `procStart` (check it against `/proc/<pid>/stat` to ignore reused pids). Other terminals and
-  multiplexers (Zellij, kitty, WezTerm, iTerm2, Warp) are not recorded there: `claude::proc_env` reads
+  multiplexers (Zellij, kitty, WezTerm, iTerm2, Warp, Ghostty) are not recorded there: `claude::proc_env` reads
   their environment variables once per process (`/proc/<pid>/environ` on Linux, `sysinfo` single-PID
-  refresh on macOS) and parses them through `core::pane::Pane::from_environ_pairs`.
+  refresh on macOS) and parses them through `core::pane::Pane::from_environ_pairs`. Ghostty's
+  AppleScript knows a terminal by its TTY only, so its pane keeps the agent's pid (`terminal::of`)
+  and the jump asks `ps` for the TTY.
 - `.claude.json`: `cachedUsageUtilization` (limits, no network needed), `additionalModelCostsCache`
   (prices), `oauthAccount`. For `~/.claude` it lives at `~/.claude.json`, otherwise inside the dir.
 - Unknown record types are counted; `swarmy doctor` reports them (format drift).

@@ -1,11 +1,12 @@
 //! Finding where an agent runs (its terminal pane) and taking the user there
-//! (`crate::core::pane::Pane`): tmux, Zellij, kitty, WezTerm, iTerm2, Warp. Not Claude Code's:
-//! every harness's agents run in terminals (reviews A-H5, B-M14).
+//! (`crate::core::pane::Pane`): tmux, Zellij, kitty, WezTerm, iTerm2, Warp, Ghostty. Not Claude
+//! Code's: every harness's agents run in terminals (reviews A-H5, B-M14).
 
 use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+pub mod ghostty;
 pub mod iterm2;
 pub mod kitty;
 pub mod proc_env;
@@ -78,7 +79,15 @@ pub(super) fn run_with_timeout(
 pub fn of(tmux_pane: Option<String>, pid: u32, proc_start: Option<&str>) -> Option<Pane> {
     match tmux_pane.filter(|t| !t.is_empty()) {
         Some(pane) => Some(Pane::Tmux { pane }),
-        None => proc_env::pane_of(pid, proc_start),
+        None => proc_env::pane_of(pid, proc_start).map(|pane| with_agent_pid(pane, pid)),
+    }
+}
+
+fn with_agent_pid(pane: Pane, pid: u32) -> Pane {
+    if matches!(pane, Pane::Ghostty { .. }) {
+        Pane::Ghostty { pid: Some(pid) }
+    } else {
+        pane
     }
 }
 
@@ -136,6 +145,13 @@ pub fn jump(pane: &Pane) -> Jump {
                 Jump::Failed(format!("Warp could not focus session: {why}"))
             }
         },
+        Pane::Ghostty { pid } => match ghostty::focus(*pid) {
+            Ok(()) => Jump::Done,
+            Err(ghostty::FocusError::Unreachable(why)) => Jump::Unreachable(why),
+            Err(ghostty::FocusError::Failed(why)) => {
+                Jump::Failed(format!("Ghostty could not focus terminal: {why}"))
+            }
+        },
     }
 }
 
@@ -161,6 +177,7 @@ mod tests {
             "ZELLIJ_SESSION_NAME",
             "ITERM_SESSION_ID",
             "WARP_TERMINAL_SESSION_UUID",
+            "GHOSTTY_SURFACE_ID",
             "TMUX",
         ]
         .iter()
@@ -168,6 +185,18 @@ mod tests {
         if !in_any {
             assert_eq!(of(None, std::process::id(), Some("test")), None);
         }
+    }
+
+    #[test]
+    fn a_ghostty_pane_carries_the_agent_pid() {
+        assert_eq!(
+            with_agent_pid(Pane::Ghostty { pid: None }, 42),
+            Pane::Ghostty { pid: Some(42) }
+        );
+        let warp = Pane::Warp {
+            session_id: "0123456789abcdef".into(),
+        };
+        assert_eq!(with_agent_pid(warp.clone(), 42), warp);
     }
 
     #[cfg(unix)]

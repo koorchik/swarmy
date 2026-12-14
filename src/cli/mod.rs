@@ -81,7 +81,7 @@ pub enum Command {
     /// Optional: add the swarmy status line to Claude Code (exact limits), save logins; with
     /// --guard, the limit guard that stops agents at a line you set.
     Setup(setup::SetupArgs),
-    /// Jump to the Claude Code that has waited for you the longest (tmux, zellij, kitty, wezterm, iTerm2, Warp).
+    /// Jump to the Claude Code that has waited for you the longest (tmux, zellij, kitty, wezterm, iTerm2, Warp, Ghostty).
     Jump {
         /// Only list who waits, do not switch.
         #[arg(long)]
@@ -499,7 +499,7 @@ fn jump(list: bool) -> anyhow::Result<()> {
     }
     let Some((name, what, Some(pane))) = waiting.iter().find(|w| w.2.is_some()).cloned() else {
         anyhow::bail!(
-            "{} session(s) wait for you, none in a supported terminal (tmux, zellij, kitty, wezterm, iTerm2, Warp)",
+            "{} session(s) wait for you, none in a supported terminal (tmux, zellij, kitty, wezterm, iTerm2, Warp, Ghostty)",
             waiting.len()
         );
     };

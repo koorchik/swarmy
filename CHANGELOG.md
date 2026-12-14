@@ -3,6 +3,12 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
+## Unreleased
+
+- **Jump to Ghostty** (macOS): `J` and `swarmy jump` focus the Ghostty terminal an agent runs in.
+  Ghostty's AppleScript finds it by the TTY of the agent's process. macOS may ask once for
+  Automation permission.
+
 ## v0.2.14
 
 A demo that starts at once, and every way of installing checked on clean machines.
