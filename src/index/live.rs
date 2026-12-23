@@ -129,6 +129,10 @@ pub struct ToolCallRow {
     pub is_error: bool,
 }
 
+/// `spend_by_session_since`. The index is named: for the `GROUP BY` SQLite would walk every
+/// request by session instead of the last hour's by time.
+const SPEND_BY_SESSION_SINCE: &str = "SELECT seat, session_id, TOTAL(cost) FROM requests INDEXED BY requests_ts WHERE ts >= ?1 GROUP BY 1, 2";
+
 /// An agent's rolled-up part (`agent_rollup`), by the agent of `?1`, `?2`, `?3`: an agent
 /// running for longer than the raw window, or a session resumed after weeks.
 macro_rules! rolled {
@@ -386,9 +390,7 @@ impl Index {
         &self,
         since: DateTime<Utc>,
     ) -> anyhow::Result<HashMap<(SeatId, SessionId), f64>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT seat, session_id, TOTAL(cost) FROM requests WHERE ts >= ?1 GROUP BY 1, 2",
-        )?;
+        let mut st = self.conn.prepare_cached(SPEND_BY_SESSION_SINCE)?;
         let rows = st.query_map(params![ms(since)], |r| {
             Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
         })?;
@@ -589,5 +591,31 @@ impl Index {
             },
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dashboard asks for the last hour's spend per session every ten seconds: it reads that
+    /// hour by the time index, not every request of the raw window by session.
+    #[test]
+    fn spend_by_session_reads_by_time() {
+        let t = tempfile::tempdir().unwrap();
+        let idx = Index::open(&t.path().join("i.sqlite")).unwrap();
+        let plan: Vec<String> = idx
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SPEND_BY_SESSION_SINCE}"))
+            .unwrap()
+            .query_map([0], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|l| l.starts_with("SEARCH requests USING INDEX requests_ts")),
+            "{plan:?}"
+        );
     }
 }

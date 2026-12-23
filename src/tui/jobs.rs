@@ -119,6 +119,8 @@ pub const COMPACT_CHUNKS_PER_RUN: usize = 4;
 /// and wait two minutes).
 pub const COMPACT_CATCH_UP: Duration = secs(50);
 pub const COMPACT_CATCH_UP_ECO: Duration = secs(300);
+/// A compaction that failed (a full disk, a busy index) is tried again this soon.
+pub const COMPACT_RETRY: Duration = secs(600);
 
 pub fn spec(job: Job) -> &'static Spec {
     let s = &JOBS[job as usize];

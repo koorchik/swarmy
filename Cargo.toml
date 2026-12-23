@@ -74,6 +74,10 @@ thiserror = "2.0.21"
 toml = "1.0.0"
 unicode-width = "0.2.3"
 
+# The allocator of the 64-bit static Linux builds (src/main.rs says why).
+[target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 # A file's identity (volume serial + file index), Windows' inode: safe wrappers, no unsafe here.
 winapi-util = "0.1.11"

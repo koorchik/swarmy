@@ -327,7 +327,7 @@ fn note_unreadable(tx: &Connection, path: &str, e: &std::io::Error) -> rusqlite:
 
 /// The index's failures that a user can act on, by kind (`IndexError`, coded): SQLite's busy,
 /// damaged and disk-full results anywhere in `e`'s chain. Anything else is left as it is.
-fn typed(e: anyhow::Error) -> anyhow::Error {
+pub(crate) fn typed(e: anyhow::Error) -> anyhow::Error {
     use rusqlite::ErrorCode as C;
     let code = e
         .chain()

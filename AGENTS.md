@@ -353,11 +353,17 @@ Releases: a `v<version>` tag matching `Cargo.toml` runs `.github/workflows/relea
 inode, no Unix modes; a rename over a file being replaced can fail for a moment —
 `fsutil::rename_over` retries) and macOS; CI runs the tests on all three.
 
-Allocator (measured 23.11.2026, x86_64 musl release, 32 cores; mimalloc was not adopted, the
-memory doubled): cold index of 2,742 transcripts (10.6 GB, 3 seats) — musl malloc 27–37 s
-wall, 32–45 CPU-s, peak RSS 270–480 MB; mimalloc 24–27 s, 33–35 CPU-s, 580–630 MB. Dashboard
-on `demo --wall` 326×81, 12 min, side by side — musl malloc 1.46 CPU-s/min, RSS 178 MB;
-mimalloc 1.32 CPU-s/min, RSS 365 MB (peak 408 MB).
+Allocator: the 64-bit musl builds use mimalloc (`src/main.rs`; `tools/dist.sh check-static` fails
+without it), every other target its system's. With musl's own a dashboard under a busy day's load
+(400+ agents of the last half hour, ~8,700 requests an hour) reached 2.4 GB in 20 hours; on that
+load about 9 MB were in use, so it looks like fragmentation (a slow leak in a rare job is not ruled
+out: no run with mimalloc was longer than 10 min). Measured 23.12.2026 on that load, x86_64
+release, 242×90, side by side for 10 min — musl malloc 175 MB and still growing, 8.2 CPU-s/min;
+mimalloc level at 150–175 MB, 6.6 CPU-s/min (glibc's: level at 81 MB over 5 min). `demo --wall`
+does not show it (measured 23.11.2026, 12 min: musl 178 MB, mimalloc 365 MB, 1.46 and 1.32
+CPU-s/min), so judge memory on real load over time, never on the demo alone. Cold index of 2,742
+transcripts (10.6 GB): musl 27–37 s, peak 270–480 MB; mimalloc 24–27 s, peak 580–630 MB. The 32-bit
+ARM builds keep musl's: not measured there, little memory, and ARMv6 would need libatomic.
 
 Visual changes to the dashboard: record at the sizes that matter (326×81 wall, 160×81 column,
 140×34 tabs) with `swarmy demo --record … --size WxH --keys …` and `tools/render_frames.py`,

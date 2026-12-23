@@ -21,7 +21,7 @@ mod limits;
 use super::alerts;
 pub use super::alerts::{Attn, AttnTarget, Tone};
 use super::theme::Theme;
-use super::{Analytics, Msg, SystemView};
+use super::{Analytics, Msg, Part, SystemView};
 use crate::claude::registry::LiveSession;
 use crate::claude::seats::Seat;
 use crate::core::harness::Harness;
@@ -255,7 +255,8 @@ pub struct App {
     pub filter: Option<String>,
     pub filter_edit: bool,
     pub toast: Option<(String, Tone, Instant)>,
-    pub error: Option<String>,
+    /// What fails now, by part of the worker's work (`error`).
+    failures: std::collections::BTreeMap<Part, String>,
     pub alerts: HashMap<String, Instant>,
     /// Where each panel was drawn last frame, for the mouse.
     pub rects: Vec<(Panel, Rect)>,
@@ -333,7 +334,7 @@ impl App {
             filter: None,
             filter_edit: false,
             toast: None,
-            error: None,
+            failures: Default::default(),
             alerts: HashMap::new(),
             rects: Vec::new(),
             rev: 0,
@@ -658,7 +659,16 @@ impl App {
                     .sort_by_key(|e| std::cmp::Reverse(e.at));
                 self.events.truncate(300);
             }
-            Msg::Error(e) => self.error = Some(e),
+            Msg::Failed(part, e) => {
+                // Logged once per failure, so a short one leaves a trace after it is over.
+                if self.failures.get(&part) != Some(&e) {
+                    self.log_event("!", format!("swarmy: {e}"), Tone::Bad);
+                    self.failures.insert(part, e);
+                }
+            }
+            Msg::Recovered(part) => {
+                self.failures.remove(&part);
+            }
         }
     }
 
@@ -673,6 +683,11 @@ impl App {
         if ev.ring {
             self.ring();
         }
+    }
+
+    /// The failure to show: the first part (in `Part`'s order) that fails now.
+    pub fn error(&self) -> Option<&str> {
+        self.failures.values().next().map(String::as_str)
     }
 
     fn diff_events(&mut self, s: &Snapshot) {

@@ -4,7 +4,7 @@
 # Everything lands in dist/ (gitignored). Runs under bash 3.2 too (macOS runners).
 #
 #   tools/dist.sh version                  # the version in Cargo.toml
-#   tools/dist.sh check-static BIN         # fails unless BIN is a static ELF (no INTERP, no NEEDED)
+#   tools/dist.sh check-static BIN         # fails unless BIN is a static ELF (no INTERP, no NEEDED; 64-bit: with mimalloc)
 #   tools/dist.sh docs BIN                 # dist/docs: man page (+ .gz) and shell completions
 #   tools/dist.sh archive TARGET BIN       # dist/swarmy-<version>-<target>.tar.gz (.zip on Windows)
 #   tools/dist.sh deb TARGET               # dist/swarmy_<version>-1_<arch>.deb  (cargo-deb)
@@ -48,6 +48,10 @@ check_static() {
     fi
     if readelf -dW "$bin" | grep -q 'NEEDED'; then
         die "$bin needs shared libraries: $(readelf -dW "$bin" | grep NEEDED | tr -s ' ')"
+    fi
+    # The 64-bit builds carry mimalloc (src/main.rs): musl's allocator grows without end there.
+    if readelf -hW "$bin" | grep -q 'ELF64' && ! grep -qa 'mimalloc' "$bin"; then
+        die "$bin has no mimalloc: the dashboard's memory would grow for as long as it runs"
     fi
     echo "dist: $bin is static (no INTERP, no NEEDED)"
 }
