@@ -106,15 +106,22 @@ impl Index {
             }
         }
         let now = ms(chrono::Utc::now());
+        let mut renamed = false;
         for s in seats {
+            renamed |= !tx
+                .prepare_cached(
+                    "SELECT 1 FROM seats WHERE seat = ?1 AND label = ?2 AND harness = ?3",
+                )?
+                .exists(params![s.id, s.label, s.harness.key()])?;
             tx.execute(
                 "INSERT INTO seats(seat, label, dir, harness, seen_at) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(seat) DO UPDATE SET label = excluded.label, dir = excluded.dir, harness = excluded.harness, seen_at = excluded.seen_at",
                 params![s.id, s.label, s.dir.to_string_lossy(), s.harness.key(), now],
             )?;
         }
-        if moved > 0 {
-            // Requests moved between seat keys: settled spend per seat changed.
+        if moved > 0 || renamed {
+            // Requests moved between seat keys, or read under another name: settled spend per
+            // seat changed.
             super::bump_settled(&tx)?;
         }
         tx.commit()?;

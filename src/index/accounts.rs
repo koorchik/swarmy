@@ -355,6 +355,13 @@ pub(super) fn record_seat_facts(
             let id = a.id();
             let plan = a.plan_label();
             let tier = a.effective_tier();
+            // Kept sums per account carry its name (`Dim::Account`).
+            let named = tx
+                .prepare_cached("SELECT 1 FROM accounts WHERE account_uuid = ?1 AND (email, display_name) IS (?2, ?3)")?
+                .exists(params![id.as_str(), a.email, a.display_name])?;
+            if !named {
+                super::bump_settled(tx)?;
+            }
             tx.prepare_cached(
                 "INSERT INTO accounts(account_uuid, email, display_name, org_name, org_uuid, plan, tier, seat, seen_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)

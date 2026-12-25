@@ -52,11 +52,16 @@ logins. Users run it in a spare terminal, mostly on laptops.
   seconds — never trigger heavy work on its mtime.
   What keeps it there (each was a regression once; keep them when changing the code around):
   - Long spans are not summed again on every pass: `index/settled.rs` cuts a span at the settled
-    horizon (a quarter hour ≥ 15 min old) and keeps the part before it per (settled generation,
-    price fingerprint); only the last quarter hours are read again. `spend_by`, `total`,
-    `matrix`, `model_substitutions`, the quarter-hour buckets, `spend_series`, `spend_since` and
-    the per-minute burn go through it (dims whose labels can change later — agent type,
-    session, agent — do not). A new recurring sum over a long span goes through it too.
+    horizon (a quarter hour ≥ 15 min old) and adds the part before it up from pieces on a fixed
+    grid (16 days, a day, 3 hours, a quarter hour), each read once per (settled generation, price
+    fingerprint) and kept; only the last quarter hours are read again. A rolling period finds
+    its pieces kept when it moves on, and no query reads more than 3 hours of requests, so SQLite
+    sorts in memory (a week in one `GROUP BY` went through a temporary file: tens of MB per
+    pass). `spend_by`, `total`, `matrix`, `model_substitutions`, the quarter-hour buckets,
+    `spend_series`, `spend_since` and the per-minute burn go through it (dims whose labels can
+    change later — agent type, session, agent — do not). A new recurring sum over a long span
+    goes through it too. Kept pieces live as long as the process: whatever changes old spend or
+    a label it is grouped by (a seat's or an account's name, a project) must `bump_settled`.
   - Per-agent reads in `live::build` are kept in `live::Reads` and read again only when
     `Index::agent_seq` moved (the index read that agent's transcript further, or another
     process committed) and on heavy ticks; the selected agent's timeline likewise.
@@ -357,7 +362,8 @@ Allocator: the 64-bit musl builds use mimalloc (`src/main.rs`; `tools/dist.sh ch
 without it), every other target its system's. With musl's own a dashboard under a busy day's load
 (400+ agents of the last half hour, ~8,700 requests an hour) reached 2.4 GB in 20 hours; on that
 load about 9 MB were in use, so it looks like fragmentation (a slow leak in a rare job is not ruled
-out: no run with mimalloc was longer than 10 min). Measured 23.12.2026 on that load, x86_64
+out). With mimalloc one real day went 190 MB (2.5 h), 366 MB (20 h), back to 321 MB (30 h); the
+next run held 78 MB after 9 h of a quiet night. Measured 23.12.2026 on that load, x86_64
 release, 242×90, side by side for 10 min — musl malloc 175 MB and still growing, 8.2 CPU-s/min;
 mimalloc level at 150–175 MB, 6.6 CPU-s/min (glibc's: level at 81 MB over 5 min). `demo --wall`
 does not show it (measured 23.11.2026, 12 min: musl 178 MB, mimalloc 365 MB, 1.46 and 1.32

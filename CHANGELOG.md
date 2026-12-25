@@ -14,6 +14,13 @@ release workflow takes a release's notes from its section here.
   with mimalloc it stayed level in a 10-minute comparison on the same load, at about 20% less
   CPU time.
 - Fixed: the last hour's spend per session read every recent request instead of that hour's.
+- Fixed: the dashboard wrote far too much to disk (about 100 GB a day on a busy machine), nearly
+  all of it temporary files of SQLite's sorts. The week's spend per seat was read again every 30
+  seconds, that pushed every other kept sum out, and the whole period was summed again every
+  quarter hour. Sums over a period are now added up from kept days, hours and quarter hours, so
+  only new spend is read. On a copy of a real index without new requests, 17 minutes: "last 30d"
+  from 71 to 2.7 MB a minute and half the CPU time, "last 7d" from 38 to 2.4 MB and half.
+- Fixed: a renamed seat or account could keep its old name in the dashboard for a while.
 
 ## v0.2.14
 

@@ -55,6 +55,7 @@ use anyhow::Context as _;
 use chrono::{DateTime, TimeZone, Utc};
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use settled::bump_settled;
 
 use crate::claude::config_json::{Account, Utilization};
 use crate::claude::files::TranscriptFile;
@@ -206,16 +207,6 @@ pub const SETTLED_AFTER_MS: i64 = 5 * 60 * 1000;
 
 /// A reading equal to a stored one (account, window, value) at most this far away is not stored.
 const READING_REPEAT_MS: i64 = 5 * 60 * 1000;
-
-/// Marks a change to settled spend (see [`SETTLED_AFTER_MS`]), inside the writing transaction.
-fn bump_settled(tx: &Connection) -> rusqlite::Result<()> {
-    tx.prepare_cached(
-        "INSERT INTO meta(key, value) VALUES ('settled_gen', '1')
-         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
-    )?
-    .execute([])?;
-    Ok(())
-}
 
 /// A file as the index has it: inode, size, offset, account, last record time; and its agent:
 /// whether it is held as unfinished, and since when a wake-up of it waits for an answer.
@@ -874,17 +865,22 @@ impl Index {
         }
         // Projects of new working directories; a new rule revision recomputes every cwd, raw or
         // rolled up, never downgrading one whose dir is gone (`projects`).
-        let cwds: Vec<String> = if rev_ok {
-            let mut known_cwd = tx.prepare("SELECT 1 FROM projects WHERE cwd = ?1")?;
-            new_cwds
-                .iter()
-                .filter(|c| !known_cwd.exists([c.as_str()]).unwrap_or(false))
-                .cloned()
-                .collect()
+        let cwds = if rev_ok {
+            projects::unknown(&tx, new_cwds)?
         } else {
             projects::every_cwd(&tx)?
         };
         projects::assign(&tx, resolver, &cwds)?;
+        // The rows read were committed before this transaction gave them their account and
+        // project: what another process summed in between must not stay kept.
+        let settled_rows = tx
+            .prepare_cached(
+                "SELECT 1 FROM requests NOT INDEXED WHERE rowid > ?1 AND ts < ?2 LIMIT 1",
+            )?
+            .exists([new_after_rowid, now - SETTLED_AFTER_MS])?;
+        if settled_rows || !rev_ok {
+            bump_settled(&tx)?;
+        }
         if !rev_ok {
             schema::set_meta(&tx, "projects_rev", PROJECTS_REV)?;
         }

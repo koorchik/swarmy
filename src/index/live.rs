@@ -406,27 +406,27 @@ impl Index {
         start: DateTime<Utc>,
         hour_from: DateTime<Utc>,
     ) -> anyhow::Result<MinuteSpend> {
-        // The kept rows start an hour before the horizon, so they cover `start` until the
-        // horizon moves.
+        // An hour before the horizon: a quarter hour, so every settled row read is kept.
         let from = settled::horizon(self.now()) - chrono::Duration::hours(1);
         let span = Span {
             start: from.min(start).min(hour_from),
             end: DateTime::<Utc>::MAX_UTC,
         };
-        let read = |c: &rusqlite::Connection, s: Span| -> anyhow::Result<Rc<Vec<CostAt>>> {
+        let read = |c: &rusqlite::Connection, s: Span| -> anyhow::Result<Vec<Rc<Vec<CostAt>>>> {
             let mut st = c.prepare_cached(
                 "SELECT ts, model, COALESCE(cost, 0.0) FROM requests WHERE ts >= ?1 AND ts < ?2",
             )?;
             let rows = st.query_map(params![ms(s.start), ms(s.end)], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
-            Ok(Rc::new(rows.collect::<Result<_, _>>()?))
+            Ok(vec![Rc::new(rows.collect::<Result<_, _>>()?)])
         };
-        let (old, new) = self.settled_read(&format!("burn_rows|{}", ms(span.start)), span, read)?;
+        // Lists of rows, added up as lists: the rows themselves are never copied.
+        let rows = self.settled_read("burn_rows", span, read, settled::merge_lists)?;
         let (t0, h0) = (ms(start), ms(hour_from));
         let mut by: HashMap<(i64, &str), f64> = HashMap::new();
         let mut hour: HashMap<&str, f64> = HashMap::new();
-        for (ts, model, cost) in old.iter().flat_map(|o| o.iter()).chain(new.iter()) {
+        for (ts, model, cost) in rows.iter().flat_map(|r| r.iter()) {
             if *ts >= t0 {
                 *by.entry(((ts - t0) / 60_000, model.as_str())).or_default() += cost;
             }
@@ -449,13 +449,13 @@ impl Index {
             start: since,
             end: DateTime::<Utc>::MAX_UTC,
         };
-        let (old, new) = self.settled_read("spend_since", span, |c, s| {
+        let read = |c: &rusqlite::Connection, s: Span| -> anyhow::Result<f64> {
             Ok(
                 c.prepare_cached("SELECT TOTAL(cost) FROM requests WHERE ts >= ?1 AND ts < ?2")?
-                    .query_row(params![ms(s.start), ms(s.end)], |r| r.get::<_, f64>(0))?,
+                    .query_row(params![ms(s.start), ms(s.end)], |r| r.get(0))?,
             )
-        })?;
-        Ok(old.map_or(new, |o| o + new))
+        };
+        self.settled_read("spend_since", span, read, settled::merge_costs)
     }
 
     /// Agents that finished since `since`, newest first (at most 60).

@@ -20,6 +20,18 @@ pub(super) fn every_cwd(tx: &Connection) -> rusqlite::Result<Vec<String>> {
     .collect()
 }
 
+/// Those of `cwds` without a project yet.
+pub(super) fn unknown(tx: &Connection, cwds: &HashSet<String>) -> rusqlite::Result<Vec<String>> {
+    let mut known = tx.prepare("SELECT 1 FROM projects WHERE cwd = ?1")?;
+    let mut out = Vec::new();
+    for c in cwds {
+        if !known.exists([c])? {
+            out.push(c.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// Records the project of each of `cwds`. A dir outside any repository (a removed worktree, a
 /// scratch dir) takes the project of the repository the sessions that used it run in, counted
 /// over raw requests and rollups alike; failing that, the session's own dir when it lies under it.
