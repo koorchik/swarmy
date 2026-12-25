@@ -21,6 +21,11 @@ release workflow takes a release's notes from its section here.
   only new spend is read. On a copy of a real index without new requests, 17 minutes: "last 30d"
   from 71 to 2.7 MB a minute and half the CPU time, "last 7d" from 38 to 2.4 MB and half.
 - Fixed: a renamed seat or account could keep its old name in the dashboard for a while.
+- Fixed: the dashboard's CPU time grew with the size of the running sessions. With over 512
+  subagent transcripts in them it loaded the index's whole file table and checked every one of
+  them each second, and it summed a session's requests (over 100,000 in one) from the beginning
+  every ten seconds. Transcripts of agents long done now take turns, and totals read only what is
+  new. Side by side on a real load for 4 minutes: 4.7 to 1.7 CPU-seconds a minute.
 
 ## v0.2.14
 

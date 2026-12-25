@@ -55,6 +55,7 @@ use anyhow::Context as _;
 use chrono::{DateTime, TimeZone, Utc};
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+pub use settled::Stamp;
 use settled::bump_settled;
 
 use crate::claude::config_json::{Account, Utilization};
@@ -113,9 +114,8 @@ const PROJECTS_REV: &str = "5";
 
 pub struct Index {
     conn: Connection,
-    /// Session dirs listed by the hot refresh, with their modification time: a dir is listed
-    /// again only when a file was added to it.
-    session_dirs: HashMap<(SeatId, String), source::ListedDirs>,
+    /// The running sessions' files, for the hot refresh.
+    listings: source::Listings,
     /// The last price book dated by `dated_prices`, by the fingerprint of the undated one.
     dated: Option<(String, PriceBook)>,
     /// Settled spend already summed (`query::settled_total`).
@@ -392,7 +392,7 @@ impl Index {
         rule_owners(&conn)?;
         Ok(Index {
             conn,
-            session_dirs: HashMap::new(),
+            listings: Default::default(),
             dated: None,
             settled: Default::default(),
             adopted: None,
@@ -467,7 +467,8 @@ impl Index {
     }
 
     /// A cheap refresh for the live view: only files touched in the last 30 minutes and the files
-    /// of running sessions (including subagents spawned since the last full scan).
+    /// of running sessions (including subagents spawned since the last full scan; those of
+    /// agents long done take turns).
     pub fn refresh_hot(
         &mut self,
         seats: &[Seat],
@@ -476,13 +477,14 @@ impl Index {
         resolver: &mut Resolver,
         prices: &PriceBook,
     ) -> anyhow::Result<RefreshStats> {
-        let since = self.now().timestamp() - 1800;
-        let mut out = source::recent_files(&self.conn, seats, since)?;
+        let now = self.now().timestamp();
+        let mut out = source::recent_files(&self.conn, seats, now - 1800)?;
+        self.listings.next_pass(live);
         for (seat_id, sid) in live {
             let Some(seat) = seats.iter().find(|s| &s.id == seat_id) else {
                 continue;
             };
-            out.extend(source::session_files(&mut self.session_dirs, seat, sid));
+            out.extend(source::session_files(&mut self.listings, seat, sid, now));
         }
         let mut seen = std::collections::HashSet::new();
         out.retain(|f| seen.insert(f.path.clone()));

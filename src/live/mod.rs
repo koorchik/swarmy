@@ -111,10 +111,12 @@ pub struct ToolLine {
 type AgentOf = (SeatId, SessionId, String);
 
 /// Per-agent reads kept from one snapshot to the next: read again only when the index wrote
-/// something of the agent's since (`Index::agent_seq`), and on every heavy tick (`build`'s
-/// `prev` is `None` then), which also picks up a reprice or a re-attribution.
+/// something of the agent's since (`Index::agent_seq`), or when old spend changed (a reprice, a
+/// re-attribution: `Index::spend_stamp`). The last minutes' spend moves with the clock, so a
+/// heavy tick (`build`'s `prev` is `None` then) reads it again while there is any.
 #[derive(Default)]
 pub struct Reads {
+    stamp: Option<crate::index::Stamp>,
     agents: HashMap<AgentOf, AgentReads>,
     /// A session's whole spend, with the session's write sequence and the price fingerprint
     /// it was read under.
@@ -268,41 +270,52 @@ pub fn build(
 
     let mut agents = Vec::new();
     let mut next: HashMap<AgentOf, AgentReads> = HashMap::new();
+    let stamp = Some(idx.spend_stamp()?);
+    if reads.stamp != stamp {
+        reads.agents.clear();
+        reads.stamp = stamp;
+    }
+    let spark_of = |key: AgentKey| -> anyhow::Result<Vec<f64>> {
+        let mut spark = vec![0.0; 15];
+        for (i, c) in idx.agent_spend_per_minute(key, spark_start)? {
+            if (0..15).contains(&i) {
+                spark[i as usize] = c;
+            }
+        }
+        Ok(spark)
+    };
     for r in &rows {
         let key = AgentKey {
             seat: &r.seat,
             session_id: &r.session_id,
             agent_id: &r.agent_id,
         };
-        // Nothing new since the previous snapshot: its reads stand (heavy ticks read again).
+        // Nothing new since the previous snapshot: its reads stand.
         let seq = idx.agent_seq(key);
         let k = (r.seat.clone(), r.session_id.clone(), r.agent_id.clone());
-        let kept = reads
-            .agents
-            .remove(&k)
-            .filter(|o| prev.is_some() && o.seq == seq);
-        let got = match kept {
-            Some(o) => o,
+        let before = reads.agents.remove(&k);
+        let done_before = before.as_ref().and_then(|o| o.done_ts);
+        let got = match before.filter(|o| o.seq == seq) {
+            Some(mut o) => {
+                if prev.is_none() && o.spark.iter().any(|c| *c > 0.0) {
+                    o.spark = spark_of(key)?;
+                }
+                o
+            }
             None => {
                 let last_req = idx.last_request(key)?.unwrap_or_default();
                 let tool = match last_req.ts {
                     Some(t) => idx.open_tool(key, t)?,
                     None => None,
                 };
-                let mut spark = vec![0.0; 15];
-                for (i, c) in idx.agent_spend_per_minute(key, spark_start)? {
-                    if (0..15).contains(&i) {
-                        spark[i as usize] = c;
-                    }
-                }
                 AgentReads {
                     seq,
                     totals: idx.agent_totals(key)?,
                     tool,
-                    done_ts: idx.last_tool_done(key)?,
+                    done_ts: idx.last_tool_done(key, done_before)?,
                     branch: idx.agent_branch(key)?,
                     last_req,
-                    spark,
+                    spark: spark_of(key)?,
                 }
             }
         };
@@ -995,6 +1008,54 @@ mod tests {
         );
         assert!((burn - total).abs() < 1e-12, "all of it in the last hour");
         assert_eq!(main(&light, "s1"), main(&heavy, "s1"), "carried over");
+    }
+
+    /// Kept reads of an agent that wrote nothing: a price change reaches them, and the last
+    /// minutes' spend moves on with the clock.
+    #[test]
+    fn kept_reads_follow_prices_and_the_clock() {
+        use crate::core::pricing::{PriceBook, RateOverrides};
+        use crate::index::scenarios::{World, assistant, owner};
+        let w = World::new(&["work"]);
+        let now = Utc::now();
+        let t = (now - Duration::seconds(90)).to_rfc3339();
+        let line = assistant(
+            "m1",
+            &t,
+            "claude-sonnet-5-5",
+            "/w/shop",
+            (20_000, 2_000),
+            &[],
+        );
+        w.append("work", "s1", &[owner("acc-a"), line]);
+        let mut idx = w.index("i.sqlite");
+        let mut book = PriceBook::builtin();
+        w.refresh(&mut idx, &[], &book);
+        let procs = crate::procs::ProcTable::empty();
+        let opts = Options::default();
+        let mut reads = Reads::default();
+        let mut agent = |idx: &Index, at| {
+            let s = build(idx, &[], &procs, &opts, at, None, &mut reads).unwrap();
+            (s.agents[0].cost, s.agents[0].spark.clone())
+        };
+        let (cost, spark) = agent(&idx, now);
+        assert!(cost > 0.0 && spark[13] > 0.0, "{spark:?}");
+        let (_, later) = agent(&idx, now + Duration::minutes(3));
+        assert!(later[13] == 0.0 && later[10] == spark[13], "{later:?}");
+        // $4 per million input, $20 output: 20,000 × 4 + 2,000 × 20 = 120,000 millionths.
+        let over = RateOverrides::default();
+        book.push_override(
+            "claude-sonnet-5-5",
+            None,
+            4.0,
+            20.0,
+            &over,
+            now.date_naive(),
+        )
+        .unwrap();
+        w.refresh(&mut idx, &[], &book);
+        let (dearer, _) = agent(&idx, now);
+        assert!((dearer - 0.12).abs() < 1e-12, "{dearer}, was {cost}");
     }
 
     #[test]

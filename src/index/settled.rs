@@ -30,7 +30,7 @@ use super::{Index, from_ms, ms, schema};
 use crate::core::period::{BUCKET_MS, Span, quarter_floor};
 
 /// What a settled part was read under: (settled generation, price fingerprint).
-type Stamp = (Option<String>, Option<String>);
+pub type Stamp = (Option<String>, Option<String>);
 
 /// A pair of names and how many requests have it (`model_substitutions`).
 type Count = (String, String, u64);
@@ -194,6 +194,13 @@ fn first_spend(c: &Connection) -> rusqlite::Result<Option<i64>> {
         .map(|t| t - t.rem_euclid(BUCKET_MS)))
 }
 
+fn stamp(c: &Connection) -> rusqlite::Result<Stamp> {
+    Ok((
+        schema::meta(c, "settled_gen")?,
+        schema::meta(c, "price_fp")?,
+    ))
+}
+
 /// One recurring sum: its name, how it reads a span and how parts of it add up.
 struct Sum<'a, T> {
     what: &'a str,
@@ -223,10 +230,7 @@ impl Index {
             None
         };
         let c: &Connection = &self.conn;
-        self.parts.under((
-            schema::meta(c, "settled_gen")?,
-            schema::meta(c, "price_fp")?,
-        ));
+        self.parts.under(stamp(c)?);
         let sum = Sum {
             what,
             read: &read,
@@ -251,6 +255,58 @@ impl Index {
             tx.commit()?;
         }
         Ok(merge(&parts))
+    }
+
+    /// A sum over everything recorded so far of something still growing (an agent's spend), in
+    /// one snapshot. `read` gets the start (`None`: from the beginning, rolled-up spend
+    /// included) and the end in epoch ms. What lies before the settled horizon is kept under
+    /// `what` as one value, and only what settled since is added to it when the horizon moves
+    /// on. Read again from the beginning when the settled generation or the prices moved.
+    pub(super) fn settled_running<T: Copy + 'static>(
+        &self,
+        what: &str,
+        read: impl Fn(&Connection, Option<i64>, i64) -> anyhow::Result<T>,
+        add: fn(T, T) -> T,
+    ) -> anyhow::Result<T> {
+        const WHOLE: Piece = (i64::MIN, i64::MAX);
+        let h = ms(horizon(self.now()));
+        let tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+        let c: &Connection = &self.conn;
+        self.parts.under(stamp(c)?);
+        let at = Instant::now();
+        let kept = self.parts.get::<(i64, T)>(what, WHOLE, at);
+        let old = match kept.as_deref() {
+            Some((until, v)) if *until == h => *v,
+            grown => {
+                let from = grown.filter(|(until, _)| *until < h);
+                let v = match from {
+                    Some((until, v)) => add(*v, read(c, Some(*until), h)?),
+                    None => read(c, None, h)?,
+                };
+                let read_now = Span {
+                    start: from.map_or(DateTime::<Utc>::MIN_UTC, |(until, _)| from_ms(*until)),
+                    end: from_ms(h),
+                };
+                if !pending(c, read_now)? {
+                    self.parts.put(what, WHOLE, Rc::new((h, v)), at);
+                }
+                v
+            }
+        };
+        let v = add(old, read(c, Some(h), i64::MAX)?);
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(v)
+    }
+
+    /// What figures of old spend were read under: they stand while this is the same.
+    pub fn spend_stamp(&self) -> anyhow::Result<Stamp> {
+        Ok(stamp(&self.conn)?)
     }
 
     /// The sum over one piece: kept, or read (a long one from shorter ones), and kept from now
@@ -903,6 +959,123 @@ mod tests {
         check(&d, "compacted, parts kept from before");
         d.idx.parts = Parts::default();
         check(&d, "compacted");
+    }
+
+    /// A long session's and an agent's totals (every second while it writes) read only what is
+    /// new, and stay what a fresh read gives: as time goes on, with a request of old times
+    /// written late, and after a compaction.
+    #[test]
+    fn running_totals_read_only_what_is_new() {
+        use crate::core::ids::SessionId;
+        use crate::index::compact::CompactOpts;
+        use crate::index::live::AgentKey;
+        let mut d = forty_days();
+        let (seat, session) = (d.w.id("work"), SessionId::new("s1"));
+        let fresh = |d: &Days| -> (i64, f64) {
+            let raw = "SELECT COUNT(*), TOTAL(cost) FROM requests";
+            let rolled = "SELECT TOTAL(requests), TOTAL(cost) FROM agent_rollup";
+            let get = |sql: &str| {
+                let row = |r: &rusqlite::Row| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?));
+                d.idx.conn.query_row(sql, [], row).unwrap()
+            };
+            let (a, b) = (get(&raw.replace("COUNT(*)", "TOTAL(1)")), get(rolled));
+            ((a.0 + b.0) as i64, a.1 + b.1)
+        };
+        let check = |d: &Days, when: &str| {
+            let key = AgentKey {
+                seat: &seat,
+                session_id: &session,
+                agent_id: "",
+            };
+            let (n, cost) = fresh(d);
+            let (got_n, got) = d.idx.agent_totals(key).unwrap();
+            assert_eq!(got_n as i64, n, "{when}");
+            assert!(close(got, cost), "{when}: {got} vs {cost}");
+            let got = d.idx.session_total(&seat, &session).unwrap();
+            assert!(close(got, cost), "{when}: {got} vs {cost}");
+        };
+        let book = PriceBook::builtin();
+        let line = |id: &str, t: DateTime<Utc>| {
+            assistant(id, &ts(t), "claude-sonnet-5-5", "/w/shop", (900, 90), &[])
+        };
+        check(&d, "first");
+        for i in 0..12 {
+            d.now += Duration::minutes(10);
+            d.idx.set_now(d.now);
+            d.w.append("work", "s1", &[line(&format!("n{i}"), d.now)]);
+            d.w.refresh(&mut d.idx, &[], &book);
+            check(&d, "going on");
+        }
+        d.w.append("work", "s1", &[line("late", d.now - Duration::days(3))]);
+        d.w.refresh(&mut d.idx, &[], &book);
+        check(&d, "late request");
+        d.idx
+            .compact(&CompactOpts {
+                keep_raw_days: 14,
+                now: d.now,
+                prices: &book,
+                seats: &d.w.seats,
+                max_chunks: None,
+            })
+            .unwrap();
+        check(&d, "compacted, kept from before");
+        d.idx.parts = Parts::default();
+        check(&d, "compacted");
+
+        // What is read: the whole once, then from where the last call settled.
+        let read = RefCell::new(Vec::new());
+        let ask = |d: &Days| {
+            let one = |_: &Connection, from: Option<i64>, to: i64| {
+                read.borrow_mut().push((from, to));
+                Ok(1)
+            };
+            d.idx.settled_running("n", one, |a, b| a + b).unwrap();
+            read.take()
+        };
+        let h = |d: &Days| ms(horizon(d.now));
+        let h0 = h(&d);
+        assert_eq!(ask(&d), [(None, h0), (Some(h0), i64::MAX)]);
+        assert_eq!(ask(&d), [(Some(h0), i64::MAX)]);
+        d.now += Duration::minutes(15);
+        d.idx.set_now(d.now);
+        let h1 = h(&d);
+        assert_eq!(ask(&d), [(Some(h0), h1), (Some(h1), i64::MAX)]);
+    }
+
+    /// The latest finished tool call: read from the latest calls once an answer is known, and
+    /// never earlier than that answer.
+    #[test]
+    fn the_last_tool_done_is_found_among_the_latest_calls() {
+        use crate::core::ids::SessionId;
+        use crate::index::live::AgentKey;
+        let d = forty_days();
+        let (seat, session) = (d.w.id("work"), SessionId::new("s1"));
+        for i in 0..500 {
+            d.idx
+                .conn
+                .execute(
+                    "INSERT INTO tool_calls(id, msg_id, seat, session_id, agent_id, ts, name, done_ts)
+                     VALUES (?1, 'm0', ?2, 's1', '', ?3, 'Bash', ?4)",
+                    params![format!("t{i}"), seat, 1000 * i, 1000 * i + 500],
+                )
+                .unwrap();
+        }
+        let key = AgentKey {
+            seat: &seat,
+            session_id: &session,
+            agent_id: "",
+        };
+        assert_eq!(d.idx.last_tool_done(key, None).unwrap(), Some(499_500));
+        let known = Some(499_500);
+        assert_eq!(d.idx.last_tool_done(key, known).unwrap(), known);
+        // A long call among the latest ones ends now.
+        let end = "UPDATE tool_calls SET done_ts = 900000 WHERE id = 't400'";
+        d.idx.conn.execute(end, []).unwrap();
+        assert_eq!(d.idx.last_tool_done(key, known).unwrap(), Some(900_000));
+        assert_eq!(
+            d.idx.last_tool_done(key, Some(950_000)).unwrap(),
+            Some(950_000)
+        );
     }
 
     /// Labels kept with a sum change it when they change: a seat's name, an account's. The new

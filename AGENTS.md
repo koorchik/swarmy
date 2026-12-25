@@ -64,11 +64,15 @@ logins. Users run it in a spare terminal, mostly on laptops.
     a label it is grouped by (a seat's or an account's name, a project) must `bump_settled`.
   - Per-agent reads in `live::build` are kept in `live::Reads` and read again only when
     `Index::agent_seq` moved (the index read that agent's transcript further, or another
-    process committed) and on heavy ticks; the selected agent's timeline likewise.
-  - The hot refresh looks up its few files by path (`plan`), never the whole `files` table,
-    runs no `COUNT(*)` over `requests`, and its writes use cached statements
-    (`prepare_cached`); a live session's spend is read again only when `Index::session_seq`
-    moved.
+    process committed) or old spend changed (`Index::spend_stamp`); the selected agent's timeline
+    likewise. An agent's and a session's totals read only what is new (`settled_running`): a
+    session can have over 100,000 requests.
+  - The hot refresh looks up its few files by path (`plan`), never the whole `files` table (it
+    does above `KNOWN_BY_PATH` files, so its list must stay short): a running session can have
+    over a thousand subagent transcripts, and those untouched for half an hour take turns, a
+    tenth a tick (`source::Listings`). It runs no `COUNT(*)` over `requests`, and its writes use
+    cached statements (`prepare_cached`); a live session's spend is read again only when
+    `Index::session_seq` moved. `demo --wall` has no session of that size: measure on real ones.
   - The UI keeps each panel's cells (`App::shots`, `view::draw_panel`) and pastes them until a
     message or an input arrives (`App::rev`) or the second changes; pulses and the spinner draw
     marks that are patched each frame (`kit::pulse`, `SPINNER_MARK`), so animated panels are
