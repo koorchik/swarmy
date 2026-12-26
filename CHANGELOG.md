@@ -26,6 +26,11 @@ release workflow takes a release's notes from its section here.
   them each second, and it summed a session's requests (over 100,000 in one) from the beginning
   every ten seconds. Transcripts of agents long done now take turns, and totals read only what is
   new. Side by side on a real load for 4 minutes: 4.7 to 1.7 CPU-seconds a minute.
+- Fixed: on Linux the dashboard kept about twice the memory it needed in huge pages, and as much
+  again in idle threads, one per core, that had read transcripts once. Huge pages are off for
+  the process, and four threads read, for as long as there is something to read.
+- Fixed: two seats of one account, one of them with an older profile, renamed the account back
+  and forth on every refresh, and each time all kept sums were read again.
 
 ## v0.2.14
 

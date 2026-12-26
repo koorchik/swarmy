@@ -10,6 +10,11 @@ use crate::core::period::{BUCKET_MS, local_midnight};
 use crate::core::pricing::{CostParts, PriceBook, PriceEntry, PriceSource, Rates};
 use crate::core::usage::Usage;
 
+/// The agents with requests not priced yet. Runs after every write: through the index of those
+/// few, named here, as SQLite would walk all requests in agent order for the `DISTINCT`.
+pub(super) const PENDING_AGENTS: &str = "SELECT DISTINCT seat, session_id, agent_id
+    FROM requests INDEXED BY requests_pending WHERE priced IS NULL";
+
 impl Index {
     /// `book` with Claude Code's prices dated. Each version of a model's cached price is recorded
     /// in `observed_prices` (a fact table) the first time it is seen, and applies from that day
@@ -138,6 +143,7 @@ impl Index {
                 [],
             )?;
         }
+        let mut priced: std::collections::HashSet<super::AgentOf> = Default::default();
         {
             let mut sel = tx.prepare("SELECT msg_id, model, ts, fast, input, cw5, cw1h, cread, output, thinking, web FROM requests WHERE priced IS NULL")?;
             let mut upd = tx.prepare(&format!(
@@ -168,6 +174,13 @@ impl Index {
                     ))
                 })?
                 .collect::<Result<_, _>>()?;
+            // Usually the agents just written; after a refresh that failed half way, others, whose
+            // figures were read without these costs (a new price moves `spend_stamp` instead).
+            if !stale {
+                let mut st = tx.prepare_cached(PENDING_AGENTS)?;
+                let agents = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                priced = agents.collect::<Result<_, _>>()?;
+            }
             for (id, model, ts, fast, usage) in rows {
                 let day = from_ms(ts).with_timezone(&Local).date_naive();
                 let p = book.cost_parts(&model, day, &usage, fast);
@@ -192,6 +205,7 @@ impl Index {
             schema::set_meta(&tx, "price_fp", &fp)?;
         }
         tx.commit()?;
+        self.changes.wrote(priced.into_iter().collect());
         Ok(())
     }
 

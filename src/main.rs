@@ -9,6 +9,11 @@ use clap::Parser;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    // mimalloc asks for huge pages, and some systems give them to everyone: then a few live
+    // bytes keep 2 MB in memory (315 MB against 158 on the same load). Where the kernel refuses,
+    // only memory is lost.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::thread::disable_transparent_huge_pages(true);
     let cli = swarmy::cli::Cli::parse();
     if let Err(e) = swarmy::cli::run(cli) {
         // Broken pipe (`swarmy report | head`) is not an error.

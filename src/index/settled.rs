@@ -1118,4 +1118,72 @@ mod tests {
         d.w.refresh(&mut d.idx, &named("a@example.com"), &book);
         assert_eq!(generation(&d), before);
     }
+
+    /// Two seats hold one account, and only one has seen its new name: the profile fetched last
+    /// names it, whichever seat comes first, and the kept sums stand from one refresh to the
+    /// next (each seat used to write its own name, every second).
+    #[test]
+    fn two_seats_of_one_account_do_not_rename_it_in_turns() {
+        use crate::index::SeatInfo;
+        use crate::index::scenarios::{account, dump};
+        let mut d = forty_days();
+        let info = |label: &str, fetched: &str, email: &str| {
+            let mut a = account("acc-a", fetched);
+            a.email = Some(email.into());
+            SeatInfo {
+                seat: crate::core::ids::SeatId::from_stored(format!("seat-{label}")),
+                label: label.into(),
+                account: Some(a),
+                switched_at: None,
+                utilization: None,
+            }
+        };
+        let old = info("one", "2026-01-01T00:00:00Z", "old@example.com");
+        let new = info("two", "2026-01-02T00:00:00Z", "new@example.com");
+        let book = PriceBook::builtin();
+        for seats in [[old.clone(), new.clone()], [new, old]] {
+            d.w.refresh(&mut d.idx, &seats, &book);
+            let before = schema::meta(&d.idx.conn, "settled_gen").unwrap();
+            for _ in 0..3 {
+                d.w.refresh(&mut d.idx, &seats, &book);
+            }
+            let after = schema::meta(&d.idx.conn, "settled_gen").unwrap();
+            assert_eq!(after, before, "nothing changed");
+            let names = dump(&d.idx, "SELECT email FROM accounts WHERE email IS NOT NULL");
+            assert!(names.len() == 1 && names[0].contains("new@"), "{names:?}");
+        }
+    }
+
+    /// A refresh that failed before pricing leaves requests without a cost; the next one prices
+    /// them, and the agent's figures kept meanwhile must be read again.
+    #[test]
+    fn pricing_what_a_failed_refresh_left_marks_its_agents() {
+        use crate::core::ids::SessionId;
+        use crate::index::live::AgentKey;
+        let mut d = forty_days();
+        let (seat, session) = (d.w.id("work"), SessionId::new("s1"));
+        let key = AgentKey {
+            seat: &seat,
+            session_id: &session,
+            agent_id: "",
+        };
+        let book = PriceBook::builtin();
+        let seq = d.idx.agent_seq(key);
+        d.idx.price_all(&book).unwrap();
+        assert_eq!(d.idx.agent_seq(key), seq, "nothing to price");
+        let left = format!("UPDATE requests SET {}", schema::unpriced_sql());
+        d.idx.conn.execute(&left, []).unwrap();
+        d.idx.price_all(&book).unwrap();
+        assert!(d.idx.agent_seq(key) > seq);
+        // It runs every second: only the unpriced requests are looked at.
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::super::prices::PENDING_AGENTS
+        );
+        let row = |r: &rusqlite::Row| r.get::<_, String>(3);
+        let mut st = d.idx.conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = st.query_map([], row).unwrap().map(Result::unwrap).collect();
+        let used = |l: &String| l.contains("requests USING INDEX requests_pending");
+        assert!(plan.iter().any(used), "{plan:?}");
+    }
 }

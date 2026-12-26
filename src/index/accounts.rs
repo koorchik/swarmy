@@ -18,7 +18,7 @@
 //!   (respecting `marks` / `rolled_until`) so `owners` recovers `<account>/<org>` from
 //!   `session-owner` records.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -350,8 +350,21 @@ pub(super) fn record_seat_facts(
     seat_info: &[SeatInfo],
     now: i64,
 ) -> rusqlite::Result<Vec<(SeatId, i64)>> {
+    // Several seats may hold one account: the profile fetched last names it. Were each seat to
+    // write its own, two that differ would undo each other on every refresh.
+    let mut newest: HashMap<AccountId, &SeatInfo> = HashMap::new();
     for si in seat_info {
-        if let Some(a) = &si.account {
+        let Some(a) = &si.account else { continue };
+        let fetched = |s: &SeatInfo| s.account.as_ref().and_then(|a| a.profile_fetched_at);
+        let named_by = newest.entry(a.id()).or_insert(si);
+        if fetched(si) > fetched(named_by) {
+            *named_by = si;
+        }
+    }
+    for si in seat_info {
+        if let Some(a) = &si.account
+            && newest.get(&a.id()).is_some_and(|n| std::ptr::eq(*n, si))
+        {
             let id = a.id();
             let plan = a.plan_label();
             let tier = a.effective_tier();

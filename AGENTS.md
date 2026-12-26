@@ -374,6 +374,13 @@ does not show it (measured 23.11.2026, 12 min: musl 178 MB, mimalloc 365 MB, 1.4
 CPU-s/min), so judge memory on real load over time, never on the demo alone. Cold index of 2,742
 transcripts (10.6 GB): musl 27–37 s, peak 270–480 MB; mimalloc 24–27 s, peak 580–630 MB. The 32-bit
 ARM builds keep musl's: not measured there, little memory, and ARMv6 would need libatomic.
+Two things held most of that memory (26.12.2026, 299 MB after 19.5 h, over 200 MB of it huge
+pages): mimalloc asks for transparent huge pages, where a few live bytes keep 2 MB, and rayon's
+global pool keeps a thread per core whose heap keeps its high-water mark. So `main` turns huge
+pages off for the process (`tests/memory.rs`; child processes inherit it), and transcripts are
+read by four threads that end with their batch (`index/readers.rs`): never use rayon's global
+pool in the dashboard. A cold index on 32 cores, side by side: 350–480 MB before, 55–165 MB
+after, equally fast (one thread writes, and is the slower part).
 
 Visual changes to the dashboard: record at the sizes that matter (326×81 wall, 160×81 column,
 140×34 tabs) with `swarmy demo --record … --size WxH --keys …` and `tools/render_frames.py`,

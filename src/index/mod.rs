@@ -35,6 +35,7 @@ mod marks;
 mod prices;
 mod projects;
 pub mod query;
+mod readers;
 mod records;
 #[cfg(test)]
 pub(crate) mod scenarios;
@@ -53,7 +54,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{DateTime, TimeZone, Utc};
-use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use settled::Stamp;
 use settled::bump_settled;
@@ -679,17 +679,16 @@ impl Index {
         let mut cwds: std::collections::HashSet<String> = std::collections::HashSet::new();
         let settled_before = ms(self.now()) - SETTLED_AFTER_MS;
         for batch in work.chunks(48) {
-            // A few small files parse faster on this thread than by waking the whole pool.
             type Parsed<'w> = (&'w Work, std::io::Result<transcript::Chunk>, write::Side);
-            fn read(w: &Work) -> Parsed<'_> {
-                let chunk = source::read_transcript_chunk(&w.file, w.start);
-                (w, chunk, write::read_side(&w.file, w.run_ended))
-            }
-            let mut parsed: Vec<Parsed> = if batch.len() < 8 {
-                batch.iter().map(read).collect()
-            } else {
-                batch.par_iter().map(read).collect()
-            };
+            let batch: Vec<&Work> = batch.iter().collect();
+            let mut parsed: Vec<Parsed> = readers::read_all(
+                &batch,
+                |w| w.size.saturating_sub(w.start),
+                |w| {
+                    let chunk = source::read_transcript_chunk(&w.file, w.start);
+                    (*w, chunk, write::read_side(&w.file, w.run_ended))
+                },
+            );
             // Owner records without an organization take the one they must be in.
             for (w, chunk, _) in &mut parsed {
                 if let Ok(c) = chunk {
