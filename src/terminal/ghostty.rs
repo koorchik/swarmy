@@ -1,14 +1,17 @@
+//! Focusing the Ghostty terminal an agent runs in (macOS, via AppleScript). Ghostty's script
+//! ids have nothing to do with the `GHOSTTY_SURFACE_ID` it gives its shells: what both sides
+//! know is the TTY, which its terminals name since Ghostty 1.4.
+
 use std::process::Command;
 
+use super::osascript::{App, FocusError};
 use super::{JUMP_TIMEOUT, RunOutcome, run_with_timeout};
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum FocusError {
-    Unreachable(String),
-    Failed(String),
-}
-
-const FOCUS_SCRIPT: &str = r#"on run argv
+/// Finds the terminal by its TTY's path.
+const GHOSTTY: App = App {
+    name: "Ghostty",
+    window: "terminal",
+    script: r#"on run argv
     set targetTty to item 1 of argv
     tell application "Ghostty"
         repeat with t in terminals
@@ -20,14 +23,17 @@ const FOCUS_SCRIPT: &str = r#"on run argv
         end repeat
     end tell
     return "not_found"
-end run"#;
+end run"#,
+};
 
-fn tty_path(ps_tty: &str) -> Option<String> {
-    let name = ps_tty.trim();
-    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()))
-        .then(|| format!("/dev/{name}"))
+/// The terminal of the process `pid` (the agent's).
+pub fn focus(pid: u32) -> Result<(), FocusError> {
+    GHOSTTY.only_on_macos()?;
+    GHOSTTY.focus(&tty_of(pid)?)
 }
 
+/// The path of a process's TTY. Asked for at the jump only: the dashboard starts no process to
+/// show where an agent runs.
 fn tty_of(pid: u32) -> Result<String, FocusError> {
     let mut cmd = Command::new("ps");
     cmd.args(["-o", "tty=", "-p"]).arg(pid.to_string());
@@ -40,49 +46,11 @@ fn tty_of(pid: u32) -> Result<String, FocusError> {
     }
 }
 
-fn classify_output(success: bool, stdout: &str, stderr: &str) -> Result<(), FocusError> {
-    if success {
-        let out = stdout.trim();
-        if out == "ok" {
-            return Ok(());
-        }
-        if out == "not_found" {
-            return Err(FocusError::Failed(
-                "Ghostty terminal is no longer open".into(),
-            ));
-        }
-    }
-    let lower = stderr.to_ascii_lowercase();
-    if stderr.contains("-1743") || lower.contains("not authorized") {
-        return Err(FocusError::Unreachable(
-            "allow Automation for Ghostty in macOS Privacy & Security settings".into(),
-        ));
-    }
-    let first = stderr
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("osascript failed");
-    Err(FocusError::Failed(first.trim().to_string()))
-}
-
-pub fn focus(pid: Option<u32>) -> Result<(), FocusError> {
-    if !cfg!(target_os = "macos") {
-        return Err(FocusError::Unreachable(
-            "Ghostty jump is only available on macOS".into(),
-        ));
-    }
-    let pid =
-        pid.ok_or_else(|| FocusError::Failed("no agent process to find its terminal by".into()))?;
-    let tty = tty_of(pid)?;
-    let mut cmd = Command::new("osascript");
-    cmd.args(["-e", FOCUS_SCRIPT, "--", tty.as_str()]);
-    match run_with_timeout(&mut cmd, JUMP_TIMEOUT) {
-        Ok(RunOutcome::Exited(status, stdout, stderr)) => {
-            classify_output(status.success(), &stdout, &stderr)
-        }
-        Ok(RunOutcome::TimedOut) => Err(FocusError::Failed("timed out waiting for Ghostty".into())),
-        Err(e) => Err(FocusError::Failed(format!("cannot run osascript: {e}"))),
-    }
+/// `ps` prints a TTY without its dir (`ttys004`), `??` for none, nothing for a process gone.
+fn tty_path(ps_tty: &str) -> Option<String> {
+    let name = ps_tty.trim();
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then(|| format!("/dev/{name}"))
 }
 
 #[cfg(test)]
@@ -94,32 +62,5 @@ mod tests {
         assert_eq!(tty_path("ttys004\n"), Some("/dev/ttys004".into()));
         assert_eq!(tty_path("??\n"), None);
         assert_eq!(tty_path(""), None);
-    }
-
-    #[test]
-    fn classifies_osascript_outcomes() {
-        assert_eq!(classify_output(true, "ok\n", ""), Ok(()));
-        assert_eq!(
-            classify_output(true, "not_found\n", ""),
-            Err(FocusError::Failed(
-                "Ghostty terminal is no longer open".into()
-            ))
-        );
-        assert_eq!(
-            classify_output(
-                false,
-                "",
-                "execution error: Not authorized to send Apple events to Ghostty. (-1743)\n"
-            ),
-            Err(FocusError::Unreachable(
-                "allow Automation for Ghostty in macOS Privacy & Security settings".into()
-            ))
-        );
-        assert_eq!(
-            classify_output(false, "", "Ghostty got an error: something went wrong\n"),
-            Err(FocusError::Failed(
-                "Ghostty got an error: something went wrong".into()
-            ))
-        );
     }
 }

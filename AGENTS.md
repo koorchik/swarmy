@@ -211,8 +211,9 @@ logins. Users run it in a spare terminal, mostly on laptops.
   multiplexers (Zellij, kitty, WezTerm, iTerm2, Warp, Ghostty) are not recorded there: `claude::proc_env` reads
   their environment variables once per process (`/proc/<pid>/environ` on Linux, `sysinfo` single-PID
   refresh on macOS) and parses them through `core::pane::Pane::from_environ_pairs`. Ghostty's
-  AppleScript knows a terminal by its TTY only, so its pane keeps the agent's pid (`terminal::of`)
-  and the jump asks `ps` for the TTY.
+  AppleScript knows a terminal by its TTY only, so its pane holds the agent's pid and the
+  jump asks `ps` for the TTY (Ghostty 1.4+). Terminals focused through AppleScript share
+  `terminal/osascript.rs`.
 - `.claude.json`: `cachedUsageUtilization` (limits, no network needed), `additionalModelCostsCache`
   (prices), `oauthAccount`. For `~/.claude` it lives at `~/.claude.json`, otherwise inside the dir.
 - Unknown record types are counted; `swarmy doctor` reports them (format drift).

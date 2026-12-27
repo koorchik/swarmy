@@ -590,9 +590,9 @@ tmux → Zellij → kitty → WezTerm → iTerm2 → Warp → Ghostty). Notes pe
 - **iTerm2** (macOS): focuses via AppleScript; macOS prompts once for Automation permission.
 - **Warp** (macOS): opens the session's `warp://session/<id>` URL (`WARP_TERMINAL_SESSION_UUID`);
   no setup. For a session that is closed, Warp only comes to the front.
-- **Ghostty** (macOS): focuses via AppleScript, finding the terminal by the TTY of the agent's
-  process. Needs `macos-applescript` (on by default). macOS may prompt once for Automation
-  permission.
+- **Ghostty** 1.4+ (macOS): focuses via AppleScript, finding the terminal by the TTY of the
+  agent's process (older versions do not name it). Needs `macos-applescript` (on by default);
+  macOS prompts once for Automation permission.
 
 Linux is the main platform. The tests run on Linux, macOS and Windows in CI. Builds: Linux x86_64,
 aarch64, ARMv7 and ARMv6 (static musl), macOS universal, Windows x86_64. Release details:

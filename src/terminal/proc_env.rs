@@ -52,7 +52,7 @@ pub fn pane_of(pid: u32, proc_start: Option<&str>) -> Option<Pane> {
         }
         let found = std::fs::read(format!("/proc/{pid}/environ"))
             .ok()
-            .and_then(|e| Pane::from_proc_environ(&e));
+            .and_then(|e| Pane::from_proc_environ(pid, &e));
         store_cached(key, found.clone());
         found
     }
@@ -102,7 +102,7 @@ pub fn pane_of(pid: u32, proc_start: Option<&str>) -> Option<Pane> {
                 .iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
-            Pane::from_environ_pairs(entries.iter().filter_map(|e| e.split_once('=')))
+            Pane::from_environ_pairs(pid, entries.iter().filter_map(|e| e.split_once('=')))
         });
         store_cached(key, found.clone());
         found
@@ -132,5 +132,5 @@ fn read_macos_env(pid: u32) -> Option<Pane> {
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-    Pane::from_environ_pairs(entries.iter().filter_map(|e| e.split_once('=')))
+    Pane::from_environ_pairs(pid, entries.iter().filter_map(|e| e.split_once('=')))
 }

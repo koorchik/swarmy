@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 pub mod ghostty;
 pub mod iterm2;
 pub mod kitty;
+pub mod osascript;
 pub mod proc_env;
 pub mod tmux;
 pub mod warp;
@@ -79,15 +80,7 @@ pub(super) fn run_with_timeout(
 pub fn of(tmux_pane: Option<String>, pid: u32, proc_start: Option<&str>) -> Option<Pane> {
     match tmux_pane.filter(|t| !t.is_empty()) {
         Some(pane) => Some(Pane::Tmux { pane }),
-        None => proc_env::pane_of(pid, proc_start).map(|pane| with_agent_pid(pane, pid)),
-    }
-}
-
-fn with_agent_pid(pane: Pane, pid: u32) -> Pane {
-    if matches!(pane, Pane::Ghostty { .. }) {
-        Pane::Ghostty { pid: Some(pid) }
-    } else {
-        pane
+        None => proc_env::pane_of(pid, proc_start),
     }
 }
 
@@ -133,8 +126,8 @@ pub fn jump(pane: &Pane) -> Jump {
         },
         Pane::ITerm2 { session_id } => match iterm2::focus(session_id) {
             Ok(()) => Jump::Done,
-            Err(iterm2::FocusError::Unreachable(why)) => Jump::Unreachable(why),
-            Err(iterm2::FocusError::Failed(why)) => {
+            Err(osascript::FocusError::Unreachable(why)) => Jump::Unreachable(why),
+            Err(osascript::FocusError::Failed(why)) => {
                 Jump::Failed(format!("iTerm2 could not focus session: {why}"))
             }
         },
@@ -147,8 +140,8 @@ pub fn jump(pane: &Pane) -> Jump {
         },
         Pane::Ghostty { pid } => match ghostty::focus(*pid) {
             Ok(()) => Jump::Done,
-            Err(ghostty::FocusError::Unreachable(why)) => Jump::Unreachable(why),
-            Err(ghostty::FocusError::Failed(why)) => {
+            Err(osascript::FocusError::Unreachable(why)) => Jump::Unreachable(why),
+            Err(osascript::FocusError::Failed(why)) => {
                 Jump::Failed(format!("Ghostty could not focus terminal: {why}"))
             }
         },
@@ -185,18 +178,6 @@ mod tests {
         if !in_any {
             assert_eq!(of(None, std::process::id(), Some("test")), None);
         }
-    }
-
-    #[test]
-    fn a_ghostty_pane_carries_the_agent_pid() {
-        assert_eq!(
-            with_agent_pid(Pane::Ghostty { pid: None }, 42),
-            Pane::Ghostty { pid: Some(42) }
-        );
-        let warp = Pane::Warp {
-            session_id: "0123456789abcdef".into(),
-        };
-        assert_eq!(with_agent_pid(warp.clone(), 42), warp);
     }
 
     #[cfg(unix)]
