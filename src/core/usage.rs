@@ -45,7 +45,7 @@ impl Usage {
     /// Share of the prompt served from the cache.
     pub fn cache_hit_ratio(&self) -> Option<f64> {
         let p = self.prompt();
-        (p > 0).then(|| self.cache_read as f64 / p as f64)
+        (p > 0).then_some(self.cache_read as f64 / p as f64)
     }
 
     pub fn is_empty(&self) -> bool {

@@ -35,6 +35,7 @@ mod marks;
 mod prices;
 mod projects;
 pub mod query;
+mod readers;
 mod records;
 #[cfg(test)]
 pub(crate) mod scenarios;
@@ -53,8 +54,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{DateTime, TimeZone, Utc};
-use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+pub use settled::Stamp;
+use settled::bump_settled;
 
 use crate::claude::config_json::{Account, Utilization};
 use crate::claude::files::TranscriptFile;
@@ -112,9 +114,8 @@ const PROJECTS_REV: &str = "5";
 
 pub struct Index {
     conn: Connection,
-    /// Session dirs listed by the hot refresh, with their modification time: a dir is listed
-    /// again only when a file was added to it.
-    session_dirs: HashMap<(SeatId, String), source::ListedDirs>,
+    /// The running sessions' files, for the hot refresh.
+    listings: source::Listings,
     /// The last price book dated by `dated_prices`, by the fingerprint of the undated one.
     dated: Option<(String, PriceBook)>,
     /// Settled spend already summed (`query::settled_total`).
@@ -206,16 +207,6 @@ pub const SETTLED_AFTER_MS: i64 = 5 * 60 * 1000;
 
 /// A reading equal to a stored one (account, window, value) at most this far away is not stored.
 const READING_REPEAT_MS: i64 = 5 * 60 * 1000;
-
-/// Marks a change to settled spend (see [`SETTLED_AFTER_MS`]), inside the writing transaction.
-fn bump_settled(tx: &Connection) -> rusqlite::Result<()> {
-    tx.prepare_cached(
-        "INSERT INTO meta(key, value) VALUES ('settled_gen', '1')
-         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
-    )?
-    .execute([])?;
-    Ok(())
-}
 
 /// A file as the index has it: inode, size, offset, account, last record time; and its agent:
 /// whether it is held as unfinished, and since when a wake-up of it waits for an answer.
@@ -327,7 +318,7 @@ fn note_unreadable(tx: &Connection, path: &str, e: &std::io::Error) -> rusqlite:
 
 /// The index's failures that a user can act on, by kind (`IndexError`, coded): SQLite's busy,
 /// damaged and disk-full results anywhere in `e`'s chain. Anything else is left as it is.
-fn typed(e: anyhow::Error) -> anyhow::Error {
+pub(crate) fn typed(e: anyhow::Error) -> anyhow::Error {
     use rusqlite::ErrorCode as C;
     let code = e
         .chain()
@@ -401,7 +392,7 @@ impl Index {
         rule_owners(&conn)?;
         Ok(Index {
             conn,
-            session_dirs: HashMap::new(),
+            listings: Default::default(),
             dated: None,
             settled: Default::default(),
             adopted: None,
@@ -476,7 +467,8 @@ impl Index {
     }
 
     /// A cheap refresh for the live view: only files touched in the last 30 minutes and the files
-    /// of running sessions (including subagents spawned since the last full scan).
+    /// of running sessions (including subagents spawned since the last full scan; those of
+    /// agents long done take turns).
     pub fn refresh_hot(
         &mut self,
         seats: &[Seat],
@@ -485,13 +477,14 @@ impl Index {
         resolver: &mut Resolver,
         prices: &PriceBook,
     ) -> anyhow::Result<RefreshStats> {
-        let since = self.now().timestamp() - 1800;
-        let mut out = source::recent_files(&self.conn, seats, since)?;
+        let now = self.now().timestamp();
+        let mut out = source::recent_files(&self.conn, seats, now - 1800)?;
+        self.listings.next_pass(live);
         for (seat_id, sid) in live {
             let Some(seat) = seats.iter().find(|s| &s.id == seat_id) else {
                 continue;
             };
-            out.extend(source::session_files(&mut self.session_dirs, seat, sid));
+            out.extend(source::session_files(&mut self.listings, seat, sid, now));
         }
         let mut seen = std::collections::HashSet::new();
         out.retain(|f| seen.insert(f.path.clone()));
@@ -686,17 +679,16 @@ impl Index {
         let mut cwds: std::collections::HashSet<String> = std::collections::HashSet::new();
         let settled_before = ms(self.now()) - SETTLED_AFTER_MS;
         for batch in work.chunks(48) {
-            // A few small files parse faster on this thread than by waking the whole pool.
             type Parsed<'w> = (&'w Work, std::io::Result<transcript::Chunk>, write::Side);
-            fn read(w: &Work) -> Parsed<'_> {
-                let chunk = source::read_transcript_chunk(&w.file, w.start);
-                (w, chunk, write::read_side(&w.file, w.run_ended))
-            }
-            let mut parsed: Vec<Parsed> = if batch.len() < 8 {
-                batch.iter().map(read).collect()
-            } else {
-                batch.par_iter().map(read).collect()
-            };
+            let batch: Vec<&Work> = batch.iter().collect();
+            let mut parsed: Vec<Parsed> = readers::read_all(
+                &batch,
+                |w| w.size.saturating_sub(w.start),
+                |w| {
+                    let chunk = source::read_transcript_chunk(&w.file, w.start);
+                    (*w, chunk, write::read_side(&w.file, w.run_ended))
+                },
+            );
             // Owner records without an organization take the one they must be in.
             for (w, chunk, _) in &mut parsed {
                 if let Ok(c) = chunk {
@@ -874,17 +866,22 @@ impl Index {
         }
         // Projects of new working directories; a new rule revision recomputes every cwd, raw or
         // rolled up, never downgrading one whose dir is gone (`projects`).
-        let cwds: Vec<String> = if rev_ok {
-            let mut known_cwd = tx.prepare("SELECT 1 FROM projects WHERE cwd = ?1")?;
-            new_cwds
-                .iter()
-                .filter(|c| !known_cwd.exists([c.as_str()]).unwrap_or(false))
-                .cloned()
-                .collect()
+        let cwds = if rev_ok {
+            projects::unknown(&tx, new_cwds)?
         } else {
             projects::every_cwd(&tx)?
         };
         projects::assign(&tx, resolver, &cwds)?;
+        // The rows read were committed before this transaction gave them their account and
+        // project: what another process summed in between must not stay kept.
+        let settled_rows = tx
+            .prepare_cached(
+                "SELECT 1 FROM requests NOT INDEXED WHERE rowid > ?1 AND ts < ?2 LIMIT 1",
+            )?
+            .exists([new_after_rowid, now - SETTLED_AFTER_MS])?;
+        if settled_rows || !rev_ok {
+            bump_settled(&tx)?;
+        }
         if !rev_ok {
             schema::set_meta(&tx, "projects_rev", PROJECTS_REV)?;
         }

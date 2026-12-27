@@ -3,7 +3,7 @@
 //! computed by hand in the comments. `World` is the fixture, shared with the limits tests.
 
 #[cfg(test)]
-pub(crate) use tests::{World, account, assistant, at, dump, owner, weekly};
+pub(crate) use tests::{World, account, assistant, at, disk_full, dump, owner, weekly};
 
 #[cfg(test)]
 mod tests {
@@ -20,6 +20,17 @@ mod tests {
     use crate::core::pricing::{PriceBook, PriceEntry, PriceSource, RateOverrides, Rates};
     use crate::index::query::{Counted, Dim, Filter};
     use crate::index::{Index, SeatInfo};
+
+    /// SQLite's own "disk is full", from a database that may not grow: for tests of what a front end
+    /// does with it.
+    pub(crate) fn disk_full() -> anyhow::Error {
+        let fill = || {
+            let c = rusqlite::Connection::open_in_memory()?;
+            c.execute_batch("CREATE TABLE t (x); PRAGMA max_page_count = 2;")?;
+            c.execute("INSERT INTO t VALUES (zeroblob(100000))", [])
+        };
+        fill().expect_err("the page limit holds").into()
+    }
 
     /// Seats and transcripts under a temp dir. Never a real config dir.
     pub(crate) struct World {

@@ -129,6 +129,10 @@ pub struct ToolCallRow {
     pub is_error: bool,
 }
 
+/// `spend_by_session_since`. The index is named: for the `GROUP BY` SQLite would walk every
+/// request by session instead of the last hour's by time.
+const SPEND_BY_SESSION_SINCE: &str = "SELECT seat, session_id, TOTAL(cost) FROM requests INDEXED BY requests_ts WHERE ts >= ?1 GROUP BY 1, 2";
+
 /// An agent's rolled-up part (`agent_rollup`), by the agent of `?1`, `?2`, `?3`: an agent
 /// running for longer than the raw window, or a session resumed after weeks.
 macro_rules! rolled {
@@ -265,18 +269,32 @@ impl Index {
     }
 
     /// Requests and their total cost over the agent's lifetime (its rolled-up part included).
+    /// Runs for every agent that writes: only its last minutes are read (`settled_running`).
     pub fn agent_totals(&self, a: AgentKey) -> anyhow::Result<(u64, f64)> {
-        let mut st = self.conn.prepare_cached(concat!(
-            "SELECT COUNT(*) + COALESCE((SELECT requests ",
-            rolled!(),
-            "), 0), TOTAL(cost) + COALESCE((SELECT cost ",
-            rolled!(),
-            "), 0) FROM requests WHERE seat = ?1 AND session_id = ?2 AND agent_id = ?3"
-        ))?;
-        let (n, cost): (i64, f64) = st
-            .query_row(params![a.seat, a.session_id, a.agent_id], |x| {
-                Ok((x.get(0)?, x.get(1)?))
-            })?;
+        let what = format!("agent|{}|{}|{}", a.seat, a.session_id, a.agent_id);
+        let read = |c: &rusqlite::Connection, from: Option<i64>, to: i64| {
+            let raw: (i64, f64) = c
+                .prepare_cached(
+                    "SELECT COUNT(*), TOTAL(cost) FROM requests
+                     WHERE seat = ?1 AND session_id = ?2 AND agent_id = ?3 AND ts >= ?4 AND ts < ?5",
+                )?
+                .query_row(
+                    params![a.seat, a.session_id, a.agent_id, from.unwrap_or(i64::MIN), to],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+            let rolled: (i64, f64) = match from {
+                Some(_) => (0, 0.0),
+                None => c
+                    .prepare_cached(concat!("SELECT requests, cost ", rolled!()))?
+                    .query_row(params![a.seat, a.session_id, a.agent_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()?
+                    .unwrap_or((0, 0.0)),
+            };
+            Ok((raw.0 + rolled.0, raw.1 + rolled.1))
+        };
+        let (n, cost) = self.settled_running(&what, read, |x, y| (x.0 + y.0, x.1 + y.1))?;
         Ok((n.max(0) as u64, cost))
     }
 
@@ -297,12 +315,19 @@ impl Index {
             .optional()?)
     }
 
-    /// When the agent's last tool call finished.
-    pub fn last_tool_done(&self, a: AgentKey) -> anyhow::Result<Option<i64>> {
+    /// When the agent's last tool call finished. `before` is the answer of an earlier call:
+    /// then only the latest calls are read, as an agent can have made thousands.
+    pub fn last_tool_done(&self, a: AgentKey, before: Option<i64>) -> anyhow::Result<Option<i64>> {
+        let latest: i64 = if before.is_some() { 200 } else { -1 };
         let mut st = self.conn.prepare_cached(
-            "SELECT MAX(done_ts) FROM tool_calls WHERE seat = ?1 AND session_id = ?2 AND agent_id = ?3",
+            "SELECT MAX(done_ts) FROM (SELECT done_ts FROM tool_calls
+               WHERE seat = ?1 AND session_id = ?2 AND agent_id = ?3 ORDER BY ts DESC LIMIT ?4)",
         )?;
-        Ok(st.query_row(params![a.seat, a.session_id, a.agent_id], |x| x.get(0))?)
+        let done: Option<i64> = st
+            .query_row(params![a.seat, a.session_id, a.agent_id, latest], |x| {
+                x.get(0)
+            })?;
+        Ok(done.max(before))
     }
 
     /// Spend per minute since `start`: (minute index from `start`, cost).
@@ -371,13 +396,28 @@ impl Index {
         })?)
     }
 
-    /// A whole session's spend, its rolled-up part included.
+    /// A whole session's spend, its rolled-up part included. A session can have over a hundred
+    /// thousand requests: only the last minutes' are read again (`settled_running`).
     pub fn session_total(&self, seat: &SeatId, session_id: &SessionId) -> anyhow::Result<f64> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT TOTAL(cost) + (SELECT TOTAL(cost) FROM agent_rollup WHERE seat = ?1 AND session_id = ?2)
-             FROM requests WHERE seat = ?1 AND session_id = ?2",
-        )?;
-        Ok(st.query_row(params![seat, session_id], |r| r.get(0))?)
+        let what = format!("session|{seat}|{session_id}");
+        let read = |c: &rusqlite::Connection, from: Option<i64>, to: i64| -> anyhow::Result<f64> {
+            Ok(match from {
+                // A stretch of minutes: by time, not through all of the session's requests.
+                Some(from) => c
+                    .prepare_cached(
+                        "SELECT TOTAL(cost) FROM requests INDEXED BY requests_ts
+                         WHERE seat = ?1 AND session_id = ?2 AND ts >= ?3 AND ts < ?4",
+                    )?
+                    .query_row(params![seat, session_id, from, to], |r| r.get(0))?,
+                None => c
+                    .prepare_cached(
+                        "SELECT TOTAL(cost) + (SELECT TOTAL(cost) FROM agent_rollup WHERE seat = ?1 AND session_id = ?2)
+                         FROM requests WHERE seat = ?1 AND session_id = ?2 AND ts < ?3",
+                    )?
+                    .query_row(params![seat, session_id, to], |r| r.get(0))?,
+            })
+        };
+        self.settled_running(&what, read, |x, y| x + y)
     }
 
     /// Spend per session since `since`, a recent time (rolled-up spend is older than the raw
@@ -386,9 +426,7 @@ impl Index {
         &self,
         since: DateTime<Utc>,
     ) -> anyhow::Result<HashMap<(SeatId, SessionId), f64>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT seat, session_id, TOTAL(cost) FROM requests WHERE ts >= ?1 GROUP BY 1, 2",
-        )?;
+        let mut st = self.conn.prepare_cached(SPEND_BY_SESSION_SINCE)?;
         let rows = st.query_map(params![ms(since)], |r| {
             Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
         })?;
@@ -404,27 +442,27 @@ impl Index {
         start: DateTime<Utc>,
         hour_from: DateTime<Utc>,
     ) -> anyhow::Result<MinuteSpend> {
-        // The kept rows start an hour before the horizon, so they cover `start` until the
-        // horizon moves.
+        // An hour before the horizon: a quarter hour, so every settled row read is kept.
         let from = settled::horizon(self.now()) - chrono::Duration::hours(1);
         let span = Span {
             start: from.min(start).min(hour_from),
             end: DateTime::<Utc>::MAX_UTC,
         };
-        let read = |c: &rusqlite::Connection, s: Span| -> anyhow::Result<Rc<Vec<CostAt>>> {
+        let read = |c: &rusqlite::Connection, s: Span| -> anyhow::Result<Vec<Rc<Vec<CostAt>>>> {
             let mut st = c.prepare_cached(
                 "SELECT ts, model, COALESCE(cost, 0.0) FROM requests WHERE ts >= ?1 AND ts < ?2",
             )?;
             let rows = st.query_map(params![ms(s.start), ms(s.end)], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
-            Ok(Rc::new(rows.collect::<Result<_, _>>()?))
+            Ok(vec![Rc::new(rows.collect::<Result<_, _>>()?)])
         };
-        let (old, new) = self.settled_read(&format!("burn_rows|{}", ms(span.start)), span, read)?;
+        // Lists of rows, added up as lists: the rows themselves are never copied.
+        let rows = self.settled_read("burn_rows", span, read, settled::merge_lists)?;
         let (t0, h0) = (ms(start), ms(hour_from));
         let mut by: HashMap<(i64, &str), f64> = HashMap::new();
         let mut hour: HashMap<&str, f64> = HashMap::new();
-        for (ts, model, cost) in old.iter().flat_map(|o| o.iter()).chain(new.iter()) {
+        for (ts, model, cost) in rows.iter().flat_map(|r| r.iter()) {
             if *ts >= t0 {
                 *by.entry(((ts - t0) / 60_000, model.as_str())).or_default() += cost;
             }
@@ -447,13 +485,13 @@ impl Index {
             start: since,
             end: DateTime::<Utc>::MAX_UTC,
         };
-        let (old, new) = self.settled_read("spend_since", span, |c, s| {
+        let read = |c: &rusqlite::Connection, s: Span| -> anyhow::Result<f64> {
             Ok(
                 c.prepare_cached("SELECT TOTAL(cost) FROM requests WHERE ts >= ?1 AND ts < ?2")?
-                    .query_row(params![ms(s.start), ms(s.end)], |r| r.get::<_, f64>(0))?,
+                    .query_row(params![ms(s.start), ms(s.end)], |r| r.get(0))?,
             )
-        })?;
-        Ok(old.map_or(new, |o| o + new))
+        };
+        self.settled_read("spend_since", span, read, settled::merge_costs)
     }
 
     /// Agents that finished since `since`, newest first (at most 60).
@@ -589,5 +627,31 @@ impl Index {
             },
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dashboard asks for the last hour's spend per session every ten seconds: it reads that
+    /// hour by the time index, not every request of the raw window by session.
+    #[test]
+    fn spend_by_session_reads_by_time() {
+        let t = tempfile::tempdir().unwrap();
+        let idx = Index::open(&t.path().join("i.sqlite")).unwrap();
+        let plan: Vec<String> = idx
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SPEND_BY_SESSION_SINCE}"))
+            .unwrap()
+            .query_map([0], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|l| l.starts_with("SEARCH requests USING INDEX requests_ts")),
+            "{plan:?}"
+        );
     }
 }

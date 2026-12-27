@@ -402,6 +402,93 @@ pub fn detect_harness(dir: &Path) -> Result<Harness, Vec<Harness>> {
     Harness::detect(|f| dir.join(f).exists())
 }
 
+fn old_program_running() -> bool {
+    let Ok(mut sys) = sysinfo::System::new() else {
+        // Cannot tell: assume it runs, and migrate another time.
+        return true;
+    };
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.processes()
+        .values()
+        .any(|p| p.name().to_string_lossy().starts_with("agentmana"))
+}
+
+/// Moves `from` into `to` entry by entry; entries that already exist in `to` stay where they are.
+fn migrate_dir(from: &std::path::Path, to: &std::path::Path) {
+    if !from.is_dir() || from == to {
+        return;
+    }
+    let _ = std::fs::create_dir_all(to);
+    if let Ok(entries) = std::fs::read_dir(from) {
+        for e in entries.flatten() {
+            let dest = to.join(e.file_name());
+            if dest.exists() {
+                if e.path().is_dir() && dest.is_dir() {
+                    migrate_dir(&e.path(), &dest);
+                }
+                continue;
+            }
+            let _ = std::fs::rename(e.path(), &dest);
+        }
+    }
+    // Remove the old dir only when everything moved.
+    let _ = std::fs::remove_dir(from);
+}
+
+/// A piece of the status line (`[statusline] segments`). A name it does not know fails
+/// `config.toml` when it is read, instead of a segment silently missing (review A-M5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSegment {
+    Attention,
+    Agents,
+    Week,
+    FiveHour,
+    Context,
+    Cost,
+    Burn,
+}
+
+/// `[statusline]` in config.toml.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatuslineConf {
+    /// Segments in display order: attention, agents, week, five_hour, context, cost, burn.
+    pub segments: Vec<StatusSegment>,
+    /// 1, or 2 for a second line with the model, effort, branch and session name.
+    pub lines: u8,
+    /// Seconds between refreshes of an idle session's line (`swarmy setup` writes it into
+    /// Claude Code's `refreshInterval`); 0 = only on Claude Code's own events.
+    pub refresh_seconds: u32,
+    /// The dashboard's summary counts while it is younger than this.
+    pub fresh_seconds: u32,
+    /// Columns left free on the right for Claude Code's own notifications.
+    pub reserve: u16,
+    /// Hide session and project names (also `SWARMY_MASK=1`).
+    pub mask: bool,
+}
+
+impl Default for StatuslineConf {
+    fn default() -> Self {
+        StatuslineConf {
+            segments: vec![
+                StatusSegment::Attention,
+                StatusSegment::Agents,
+                StatusSegment::Week,
+                StatusSegment::FiveHour,
+                StatusSegment::Context,
+                StatusSegment::Cost,
+                StatusSegment::Burn,
+            ],
+            lines: 1,
+            refresh_seconds: 10,
+            fresh_seconds: 15,
+            reserve: 0,
+            mask: false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,92 +690,5 @@ mod tests {
             toml::from_str::<Config>("[guard]\nweeks = 85\n").is_err(),
             "unknown keys are errors"
         );
-    }
-}
-
-fn old_program_running() -> bool {
-    let Ok(mut sys) = sysinfo::System::new() else {
-        // Cannot tell: assume it runs, and migrate another time.
-        return true;
-    };
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    sys.processes()
-        .values()
-        .any(|p| p.name().to_string_lossy().starts_with("agentmana"))
-}
-
-/// Moves `from` into `to` entry by entry; entries that already exist in `to` stay where they are.
-fn migrate_dir(from: &std::path::Path, to: &std::path::Path) {
-    if !from.is_dir() || from == to {
-        return;
-    }
-    let _ = std::fs::create_dir_all(to);
-    if let Ok(entries) = std::fs::read_dir(from) {
-        for e in entries.flatten() {
-            let dest = to.join(e.file_name());
-            if dest.exists() {
-                if e.path().is_dir() && dest.is_dir() {
-                    migrate_dir(&e.path(), &dest);
-                }
-                continue;
-            }
-            let _ = std::fs::rename(e.path(), &dest);
-        }
-    }
-    // Remove the old dir only when everything moved.
-    let _ = std::fs::remove_dir(from);
-}
-
-/// A piece of the status line (`[statusline] segments`). A name it does not know fails
-/// `config.toml` when it is read, instead of a segment silently missing (review A-M5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StatusSegment {
-    Attention,
-    Agents,
-    Week,
-    FiveHour,
-    Context,
-    Cost,
-    Burn,
-}
-
-/// `[statusline]` in config.toml.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct StatuslineConf {
-    /// Segments in display order: attention, agents, week, five_hour, context, cost, burn.
-    pub segments: Vec<StatusSegment>,
-    /// 1, or 2 for a second line with the model, effort, branch and session name.
-    pub lines: u8,
-    /// Seconds between refreshes of an idle session's line (`swarmy setup` writes it into
-    /// Claude Code's `refreshInterval`); 0 = only on Claude Code's own events.
-    pub refresh_seconds: u32,
-    /// The dashboard's summary counts while it is younger than this.
-    pub fresh_seconds: u32,
-    /// Columns left free on the right for Claude Code's own notifications.
-    pub reserve: u16,
-    /// Hide session and project names (also `SWARMY_MASK=1`).
-    pub mask: bool,
-}
-
-impl Default for StatuslineConf {
-    fn default() -> Self {
-        StatuslineConf {
-            segments: vec![
-                StatusSegment::Attention,
-                StatusSegment::Agents,
-                StatusSegment::Week,
-                StatusSegment::FiveHour,
-                StatusSegment::Context,
-                StatusSegment::Cost,
-                StatusSegment::Burn,
-            ],
-            lines: 1,
-            refresh_seconds: 10,
-            fresh_seconds: 15,
-            reserve: 0,
-            mask: false,
-        }
     }
 }

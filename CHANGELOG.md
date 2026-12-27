@@ -3,6 +3,38 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
+## v0.2.15
+
+The dashboard left running for days: memory that stays level, far less written to disk, and CPU
+time that no longer grows with the size of your sessions.
+
+- Fixed: an error of the dashboard's background work (a disk that was full for a moment, a busy
+  index) stayed on screen until swarmy was closed. It goes away once the work that failed works
+  again; EVENTS keeps a line about it. A full disk is named as such wherever it is met, and a
+  compaction that failed is tried again in 10 minutes instead of 6 hours.
+- Changed: the static Linux builds for x86_64 and arm64 use the mimalloc allocator. With musl's
+  the dashboard's memory kept growing under hundreds of agents (one reached 2.4 GB in 20 hours);
+  with mimalloc, and the huge pages below off, it held 98 MB after 28 hours of real work (157 MB
+  at its peak).
+- Fixed: the last hour's spend per session read every recent request instead of that hour's.
+- Fixed: the dashboard wrote far too much to disk (about 100 GB a day on a busy machine), nearly
+  all of it temporary files of SQLite's sorts. The week's spend per seat was read again every 30
+  seconds, that pushed every other kept sum out, and the whole period was summed again every
+  quarter hour. Sums over a period are now added up from kept days, hours and quarter hours, so
+  only new spend is read. On a copy of a real index without new requests, 17 minutes: "last 30d"
+  from 71 to 2.7 MB a minute and half the CPU time, "last 7d" from 38 to 2.4 MB and half.
+- Fixed: a renamed seat or account could keep its old name in the dashboard for a while.
+- Fixed: the dashboard's CPU time grew with the size of the running sessions. With over 512
+  subagent transcripts in them it loaded the index's whole file table and checked every one of
+  them each second, and it summed a session's requests (over 100,000 in one) from the beginning
+  every ten seconds. Transcripts of agents long done now take turns, and totals read only what is
+  new. Side by side on a real load for 4 minutes: 4.7 to 1.7 CPU-seconds a minute.
+- Fixed: on Linux the dashboard kept about twice the memory it needed in huge pages, and as much
+  again in idle threads, one per core, that had read transcripts once. Huge pages are off for
+  the process, and four threads read, for as long as there is something to read.
+- Fixed: two seats of one account, one of them with an older profile, renamed the account back
+  and forth on every refresh, and each time all kept sums were read again.
+
 ## v0.2.14
 
 A demo that starts at once, and every way of installing checked on clean machines.
