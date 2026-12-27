@@ -1,13 +1,15 @@
 //! Finding where an agent runs (its terminal pane) and taking the user there
-//! (`crate::core::pane::Pane`): tmux, Zellij, kitty, WezTerm, iTerm2, Warp. Not Claude Code's:
-//! every harness's agents run in terminals (reviews A-H5, B-M14).
+//! (`crate::core::pane::Pane`): tmux, Zellij, kitty, WezTerm, iTerm2, Warp, Ghostty. Not Claude
+//! Code's: every harness's agents run in terminals (reviews A-H5, B-M14).
 
 use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+pub mod ghostty;
 pub mod iterm2;
 pub mod kitty;
+pub mod osascript;
 pub mod proc_env;
 pub mod tmux;
 pub mod warp;
@@ -124,8 +126,8 @@ pub fn jump(pane: &Pane) -> Jump {
         },
         Pane::ITerm2 { session_id } => match iterm2::focus(session_id) {
             Ok(()) => Jump::Done,
-            Err(iterm2::FocusError::Unreachable(why)) => Jump::Unreachable(why),
-            Err(iterm2::FocusError::Failed(why)) => {
+            Err(osascript::FocusError::Unreachable(why)) => Jump::Unreachable(why),
+            Err(osascript::FocusError::Failed(why)) => {
                 Jump::Failed(format!("iTerm2 could not focus session: {why}"))
             }
         },
@@ -134,6 +136,13 @@ pub fn jump(pane: &Pane) -> Jump {
             Err(warp::FocusError::Unreachable(why)) => Jump::Unreachable(why),
             Err(warp::FocusError::Failed(why)) => {
                 Jump::Failed(format!("Warp could not focus session: {why}"))
+            }
+        },
+        Pane::Ghostty { pid } => match ghostty::focus(*pid) {
+            Ok(()) => Jump::Done,
+            Err(osascript::FocusError::Unreachable(why)) => Jump::Unreachable(why),
+            Err(osascript::FocusError::Failed(why)) => {
+                Jump::Failed(format!("Ghostty could not focus terminal: {why}"))
             }
         },
     }
@@ -161,6 +170,7 @@ mod tests {
             "ZELLIJ_SESSION_NAME",
             "ITERM_SESSION_ID",
             "WARP_TERMINAL_SESSION_UUID",
+            "GHOSTTY_SURFACE_ID",
             "TMUX",
         ]
         .iter()

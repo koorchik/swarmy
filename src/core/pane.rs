@@ -1,6 +1,6 @@
 //! Where a Claude Code runs, so `J` and `swarmy jump` can take the user there: a tmux pane,
-//! a Zellij pane, a kitty window, a WezTerm pane, an iTerm2 session, or a Warp session. Plain
-//! data; finding and focusing it is `claude::pane`.
+//! a Zellij pane, a kitty window, a WezTerm pane, an iTerm2 session, a Warp session, or a
+//! Ghostty terminal. Plain data; finding and focusing it is `claude::pane`.
 
 use std::fmt;
 
@@ -27,6 +27,9 @@ pub enum Pane {
     ITerm2 { session_id: String },
     /// `WARP_TERMINAL_SESSION_UUID`.
     Warp { session_id: String },
+    /// `GHOSTTY_SURFACE_ID`, with `TERM_PROGRAM=ghostty`. Its AppleScript knows a terminal only by
+    /// its TTY, so the agent's process stands for it.
+    Ghostty { pid: u32 },
 }
 
 /// Whether `id` looks like a Warp session id (hex, maybe with dashes), so only such an id ends up
@@ -47,12 +50,13 @@ pub struct KittyWindow {
 }
 
 impl Pane {
-    /// Detect a terminal or multiplexer pane from `(key, value)` environment pairs.
+    /// Detect the terminal or multiplexer pane of process `pid` from its environment, as
+    /// `(key, value)` pairs.
     ///
     /// Precedence follows nesting (innermost multiplexer wins over outer terminal):
-    /// Zellij -> Kitty -> WezTerm -> iTerm2 -> Warp. (`tmux` is checked first from Claude Code's
-    /// registry.)
-    pub fn from_environ_pairs<'a, I>(vars: I) -> Option<Pane>
+    /// Zellij -> Kitty -> WezTerm -> iTerm2 -> Warp -> Ghostty. (`tmux` is checked first from
+    /// Claude Code's registry.)
+    pub fn from_environ_pairs<'a, I>(pid: u32, vars: I) -> Option<Pane>
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
     {
@@ -65,6 +69,8 @@ impl Pane {
         let mut wezterm_socket: Option<String> = None;
         let mut iterm_session: Option<String> = None;
         let mut warp_session: Option<String> = None;
+        let mut ghostty_surface = false;
+        let mut ghostty_term = false;
         let mut in_tmux = false;
         let mut tmux_pane: Option<String> = None;
 
@@ -100,6 +106,10 @@ impl Pane {
                 iterm_session = Some(id.to_string());
             } else if k == "WARP_TERMINAL_SESSION_UUID" && is_warp_session_id(v) {
                 warp_session = Some(v.to_string());
+            } else if k == "GHOSTTY_SURFACE_ID" {
+                ghostty_surface = true;
+            } else if k == "TERM_PROGRAM" {
+                ghostty_term = v == "ghostty";
             }
         }
 
@@ -129,17 +139,24 @@ impl Pane {
         if let Some(session_id) = iterm_session {
             return Some(Pane::ITerm2 { session_id });
         }
-        warp_session.map(|session_id| Pane::Warp { session_id })
+        if let Some(session_id) = warp_session {
+            return Some(Pane::Warp { session_id });
+        }
+        // An editor started from a Ghostty shell inherits the surface but names itself.
+        (ghostty_surface && ghostty_term).then_some(Pane::Ghostty { pid })
     }
 
-    /// Detect a pane from `/proc/<pid>/environ` bytes (NUL-separated `KEY=VALUE` entries).
-    pub fn from_proc_environ(environ: &[u8]) -> Option<Pane> {
+    /// Detect the pane of process `pid` from its `/proc/<pid>/environ` bytes (NUL-separated `KEY=VALUE` entries).
+    pub fn from_proc_environ(pid: u32, environ: &[u8]) -> Option<Pane> {
         let decoded: Vec<String> = environ
             .split(|b| *b == 0)
             .filter(|entry| !entry.is_empty())
             .map(|entry| String::from_utf8_lossy(entry).into_owned())
             .collect();
-        Self::from_environ_pairs(decoded.iter().filter_map(|entry| entry.split_once('=')))
+        Self::from_environ_pairs(
+            pid,
+            decoded.iter().filter_map(|entry| entry.split_once('=')),
+        )
     }
 
     /// The terminal or multiplexer it lives in, for labels.
@@ -151,6 +168,7 @@ impl Pane {
             Pane::WezTerm { .. } => "wezterm",
             Pane::ITerm2 { .. } => "iTerm2",
             Pane::Warp { .. } => "Warp",
+            Pane::Ghostty { .. } => "Ghostty",
         }
     }
 
@@ -164,6 +182,7 @@ impl Pane {
             Pane::ITerm2 { session_id } | Pane::Warp { session_id } => {
                 format!("session {}", short(session_id))
             }
+            Pane::Ghostty { pid } => format!("pid {pid}"),
         }
     }
 }
@@ -178,6 +197,9 @@ impl fmt::Display for Pane {
 mod tests {
     use super::*;
 
+    /// The process whose environment is read.
+    const PID: u32 = 42;
+
     #[test]
     fn tmux_inside_a_terminal_is_the_pane() {
         let env = [
@@ -186,13 +208,13 @@ mod tests {
             ("TMUX_PANE", "%12"),
         ];
         assert_eq!(
-            Pane::from_environ_pairs(env),
+            Pane::from_environ_pairs(PID, env),
             Some(Pane::Tmux { pane: "%12".into() })
         );
         // A TMUX_PANE left over without TMUX (a shell started from tmux, then detached) is not.
         let env = [("KITTY_WINDOW_ID", "3"), ("TMUX_PANE", "%12")];
         assert!(matches!(
-            Pane::from_environ_pairs(env),
+            Pane::from_environ_pairs(PID, env),
             Some(Pane::Kitty { .. })
         ));
     }
@@ -201,7 +223,7 @@ mod tests {
     fn reads_kitty_window_socket_and_pid_from_proc_environ() {
         let env = b"PATH=/usr/bin\0KITTY_WINDOW_ID=7\0KITTY_LISTEN_ON=unix:@kitty-42\0KITTY_PID=42\0TERM=xterm-kitty\0";
         assert_eq!(
-            Pane::from_proc_environ(env),
+            Pane::from_proc_environ(PID, env),
             Some(Pane::Kitty {
                 window: KittyWindow {
                     id: 7,
@@ -215,7 +237,7 @@ mod tests {
     #[test]
     fn kitty_without_listen_on_has_no_socket() {
         assert_eq!(
-            Pane::from_proc_environ(b"KITTY_WINDOW_ID=3\0KITTY_PID=99\0"),
+            Pane::from_proc_environ(PID, b"KITTY_WINDOW_ID=3\0KITTY_PID=99\0"),
             Some(Pane::Kitty {
                 window: KittyWindow {
                     id: 3,
@@ -230,14 +252,14 @@ mod tests {
     fn reads_wezterm_pane_and_socket() {
         let env = b"WEZTERM_PANE=12\0WEZTERM_UNIX_SOCKET=/run/user/1000/wezterm/gui-sock-1\0";
         assert_eq!(
-            Pane::from_proc_environ(env),
+            Pane::from_proc_environ(PID, env),
             Some(Pane::WezTerm {
                 pane_id: 12,
                 socket: Some("/run/user/1000/wezterm/gui-sock-1".into()),
             })
         );
         assert_eq!(
-            Pane::from_proc_environ(b"WEZTERM_PANE=0\0"),
+            Pane::from_proc_environ(PID, b"WEZTERM_PANE=0\0"),
             Some(Pane::WezTerm {
                 pane_id: 0,
                 socket: None,
@@ -249,28 +271,31 @@ mod tests {
     fn reads_zellij_session_and_pane() {
         let env = b"ZELLIJ_SESSION_NAME=dev\0ZELLIJ_PANE_ID=3\0";
         assert_eq!(
-            Pane::from_proc_environ(env),
+            Pane::from_proc_environ(PID, env),
             Some(Pane::Zellij {
                 session: "dev".into(),
                 pane_id: "3".into(),
             })
         );
         // Incomplete Zellij env is ignored.
-        assert_eq!(Pane::from_proc_environ(b"ZELLIJ_SESSION_NAME=dev\0"), None);
+        assert_eq!(
+            Pane::from_proc_environ(PID, b"ZELLIJ_SESSION_NAME=dev\0"),
+            None
+        );
     }
 
     #[test]
     fn reads_iterm2_session_uuid() {
         let env = b"ITERM_SESSION_ID=w0t1p2:11223344-5566-7788-99AA-BBCCDDEEFF00\0";
         assert_eq!(
-            Pane::from_proc_environ(env),
+            Pane::from_proc_environ(PID, env),
             Some(Pane::ITerm2 {
                 session_id: "11223344-5566-7788-99AA-BBCCDDEEFF00".into(),
             })
         );
         // Bare ID without colon prefix is kept as-is.
         assert_eq!(
-            Pane::from_proc_environ(b"ITERM_SESSION_ID=abcdef1234\0"),
+            Pane::from_proc_environ(PID, b"ITERM_SESSION_ID=abcdef1234\0"),
             Some(Pane::ITerm2 {
                 session_id: "abcdef1234".into(),
             })
@@ -281,14 +306,14 @@ mod tests {
     fn reads_warp_session_uuid() {
         let env = b"TERM_PROGRAM=WarpTerminal\0WARP_TERMINAL_SESSION_UUID=0123456789abcdef0123456789abcdef\0WARP_FOCUS_URL=warp://session/0123456789abcdef0123456789abcdef\0";
         assert_eq!(
-            Pane::from_proc_environ(env),
+            Pane::from_proc_environ(PID, env),
             Some(Pane::Warp {
                 session_id: "0123456789abcdef0123456789abcdef".into(),
             })
         );
         // Anything but a hex id is ignored, so it never reaches the focus URL.
         assert_eq!(
-            Pane::from_proc_environ(b"WARP_TERMINAL_SESSION_UUID=abc/../x?y\0"),
+            Pane::from_proc_environ(PID, b"WARP_TERMINAL_SESSION_UUID=abc/../x?y\0"),
             None
         );
     }
@@ -297,7 +322,7 @@ mod tests {
     fn multiplexer_wins_over_warp() {
         let zellij_in_warp = b"WARP_TERMINAL_SESSION_UUID=0123456789abcdef0123456789abcdef\0ZELLIJ_SESSION_NAME=work\0ZELLIJ_PANE_ID=5\0";
         assert_eq!(
-            Pane::from_proc_environ(zellij_in_warp),
+            Pane::from_proc_environ(PID, zellij_in_warp),
             Some(Pane::Zellij {
                 session: "work".into(),
                 pane_id: "5".into(),
@@ -310,7 +335,7 @@ mod tests {
         let zellij_in_kitty =
             b"KITTY_WINDOW_ID=7\0KITTY_LISTEN_ON=unix:@k\0ZELLIJ_SESSION_NAME=work\0ZELLIJ_PANE_ID=5\0";
         assert_eq!(
-            Pane::from_proc_environ(zellij_in_kitty),
+            Pane::from_proc_environ(PID, zellij_in_kitty),
             Some(Pane::Zellij {
                 session: "work".into(),
                 pane_id: "5".into(),
@@ -319,7 +344,7 @@ mod tests {
         let zellij_in_wezterm =
             b"WEZTERM_PANE=2\0ZELLIJ_SESSION_NAME=work\0ZELLIJ_PANE_ID=terminal_9\0";
         assert_eq!(
-            Pane::from_proc_environ(zellij_in_wezterm),
+            Pane::from_proc_environ(PID, zellij_in_wezterm),
             Some(Pane::Zellij {
                 session: "work".into(),
                 pane_id: "terminal_9".into(),
@@ -328,13 +353,39 @@ mod tests {
     }
 
     #[test]
+    fn reads_ghostty_only_where_it_is_the_terminal_program() {
+        let env = b"TERM_PROGRAM=ghostty\0GHOSTTY_SURFACE_ID=0x1\0";
+        assert_eq!(
+            Pane::from_proc_environ(PID, env),
+            Some(Pane::Ghostty { pid: PID })
+        );
+        let editor_from_ghostty = b"TERM_PROGRAM=vscode\0GHOSTTY_SURFACE_ID=0x1\0";
+        assert_eq!(Pane::from_proc_environ(PID, editor_from_ghostty), None);
+    }
+
+    #[test]
+    fn multiplexer_wins_over_ghostty() {
+        let zellij_in_ghostty = b"TERM_PROGRAM=ghostty\0GHOSTTY_SURFACE_ID=0x1\0ZELLIJ_SESSION_NAME=work\0ZELLIJ_PANE_ID=5\0";
+        assert_eq!(
+            Pane::from_proc_environ(PID, zellij_in_ghostty),
+            Some(Pane::Zellij {
+                session: "work".into(),
+                pane_id: "5".into(),
+            })
+        );
+    }
+
+    #[test]
     fn outside_supported_terminals_there_is_no_pane() {
         assert_eq!(
-            Pane::from_proc_environ(b"TERM=xterm-256color\0KITTY_LISTEN_ON=unix:@x\0"),
+            Pane::from_proc_environ(PID, b"TERM=xterm-256color\0KITTY_LISTEN_ON=unix:@x\0"),
             None
         );
-        assert_eq!(Pane::from_proc_environ(b"KITTY_WINDOW_ID=\0"), None);
-        assert_eq!(Pane::from_proc_environ(b"WEZTERM_PANE=notanumber\0"), None);
+        assert_eq!(Pane::from_proc_environ(PID, b"KITTY_WINDOW_ID=\0"), None);
+        assert_eq!(
+            Pane::from_proc_environ(PID, b"WEZTERM_PANE=notanumber\0"),
+            None
+        );
     }
 
     #[test]
@@ -376,6 +427,7 @@ mod tests {
             session_id: "0123456789abcdef0123456789abcdef".into(),
         };
         assert_eq!(warp.to_string(), "Warp session 01234567");
+        assert_eq!(Pane::Ghostty { pid: PID }.to_string(), "Ghostty pid 42");
     }
 
     #[test]
@@ -405,6 +457,7 @@ mod tests {
             Pane::Warp {
                 session_id: "0123456789abcdef0123456789abcdef".into(),
             },
+            Pane::Ghostty { pid: PID },
         ];
         for pane in cases {
             let json = serde_json::to_string(&pane).unwrap();
