@@ -119,6 +119,8 @@ pub const COMPACT_CHUNKS_PER_RUN: usize = 4;
 /// and wait two minutes).
 pub const COMPACT_CATCH_UP: Duration = secs(50);
 pub const COMPACT_CATCH_UP_ECO: Duration = secs(300);
+/// A compaction that failed (a full disk, a busy index) is tried again this soon.
+pub const COMPACT_RETRY: Duration = secs(600);
 
 pub fn spec(job: Job) -> &'static Spec {
     let s = &JOBS[job as usize];
@@ -154,6 +156,8 @@ pub const TICK_STEP: Duration = Duration::from_millis(100);
 /// When each job last ran.
 pub struct Schedule {
     last: [Option<Instant>; JOBS.len()],
+    /// Due at this time instead of a period after `last` (`again_in`).
+    next: [Option<Instant>; JOBS.len()],
     pub eco: bool,
 }
 
@@ -163,8 +167,11 @@ impl Schedule {
         Schedule {
             last: JOBS.map(|s| match s.start {
                 Start::Due => None,
-                Start::Waits => Some(now),
-                Start::After(d) => now.checked_sub(s.every.saturating_sub(d)),
+                Start::Waits | Start::After(_) => Some(now),
+            }),
+            next: JOBS.map(|s| match s.start {
+                Start::After(d) => Some(now + d),
+                Start::Due | Start::Waits => None,
             }),
             eco,
         }
@@ -175,18 +182,25 @@ impl Schedule {
         if self.eco { s.eco } else { s.every }
     }
 
-    /// Never ran, or its period has passed.
+    /// Never ran, or its period (or the time `again_in` set) has passed.
     pub fn due(&self, job: Job) -> bool {
+        if let Some(at) = self.next[job as usize] {
+            return Instant::now() > at;
+        }
         self.last[job as usize].is_none_or(|t| t.elapsed() > self.period(job))
     }
 
     pub fn done(&mut self, job: Job) {
         self.last[job as usize] = Some(Instant::now());
+        self.next[job as usize] = None;
     }
 
     /// Ran, and is due again in `soon` instead of its period (a backlog to catch up).
     pub fn again_in(&mut self, job: Job, soon: Duration) {
-        self.last[job as usize] = Instant::now().checked_sub(self.period(job).saturating_sub(soon));
+        // The time to come, not a last run far back: Windows counts from the boot, and has no
+        // time before it.
+        self.done(job);
+        self.next[job as usize] = Some(Instant::now() + soon);
     }
 
     /// A result computed at `at` by this job is still within its period.
@@ -275,16 +289,27 @@ mod tests {
         let mut s = Schedule::new(false);
         assert!(!s.due(Job::Compact), "not on the first tick");
         // Ten minutes after the start (the boot refresh and the first full refreshes are done).
-        let started = |ago: u64| Instant::now().checked_sub(secs(ago + 6 * 3600 - 600));
-        s.last[Job::Compact as usize] = started(590);
+        let pass = |s: &mut Schedule, n: u64| {
+            let next = &mut s.next[Job::Compact as usize];
+            *next = next.and_then(|t| t.checked_sub(secs(n)));
+            assert!(next.is_some());
+        };
+        pass(&mut s, 590);
         assert!(!s.due(Job::Compact));
-        s.last[Job::Compact as usize] = started(601);
+        pass(&mut s, 11);
         assert!(s.due(Job::Compact));
         // A backlog: due again in a minute, then six hours once caught up.
         s.again_in(Job::Compact, COMPACT_CATCH_UP);
         assert!(!s.due(Job::Compact));
-        s.last[Job::Compact as usize] =
-            s.last[Job::Compact as usize].and_then(|t| t.checked_sub(secs(61)));
+        pass(&mut s, 61);
+        assert!(s.due(Job::Compact));
+        // It failed: again in ten minutes, not sooner. The time is one to come: on Windows a
+        // computer just started has no time six hours back, and "never ran" is due at once.
+        s.again_in(Job::Compact, COMPACT_RETRY);
+        assert!(s.next[Job::Compact as usize].is_some_and(|t| t > Instant::now()));
+        pass(&mut s, 590);
+        assert!(!s.due(Job::Compact));
+        pass(&mut s, 11);
         assert!(s.due(Job::Compact));
         s.done(Job::Compact);
         assert!(!s.due(Job::Compact));

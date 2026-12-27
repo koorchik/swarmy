@@ -1,6 +1,6 @@
 [package]
 name = "swarmy"
-version = "0.2.14"
+version = "0.2.15"
 edition = "2024"
 authors = ["Viktor Turskyi"]
 description = "Real-time analytics dashboard for coding agents (Claude Code, Antigravity, Codex): live swarm, history, API-equivalent spend, weekly limits, and a vault for OAuth logins"
@@ -73,6 +73,14 @@ sysinfo = "0.40.4"
 thiserror = "2.0.21"
 toml = "1.0.0"
 unicode-width = "0.2.3"
+
+# The allocator of the 64-bit static Linux builds (src/main.rs says why).
+[target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Turns huge pages off for the process (src/main.rs); no unsafe here.
+rustix = { version = "1.1", default-features = false, features = ["std", "thread"] }
 
 [target.'cfg(windows)'.dependencies]
 # A file's identity (volume serial + file index), Windows' inode: safe wrappers, no unsafe here.

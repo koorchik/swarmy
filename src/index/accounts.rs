@@ -18,7 +18,7 @@
 //!   (respecting `marks` / `rolled_until`) so `owners` recovers `<account>/<org>` from
 //!   `session-owner` records.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -350,11 +350,31 @@ pub(super) fn record_seat_facts(
     seat_info: &[SeatInfo],
     now: i64,
 ) -> rusqlite::Result<Vec<(SeatId, i64)>> {
+    // Several seats may hold one account: the profile fetched last names it. Were each seat to
+    // write its own, two that differ would undo each other on every refresh.
+    let mut newest: HashMap<AccountId, &SeatInfo> = HashMap::new();
     for si in seat_info {
-        if let Some(a) = &si.account {
+        let Some(a) = &si.account else { continue };
+        let fetched = |s: &SeatInfo| s.account.as_ref().and_then(|a| a.profile_fetched_at);
+        let named_by = newest.entry(a.id()).or_insert(si);
+        if fetched(si) > fetched(named_by) {
+            *named_by = si;
+        }
+    }
+    for si in seat_info {
+        if let Some(a) = &si.account
+            && newest.get(&a.id()).is_some_and(|n| std::ptr::eq(*n, si))
+        {
             let id = a.id();
             let plan = a.plan_label();
             let tier = a.effective_tier();
+            // Kept sums per account carry its name (`Dim::Account`).
+            let named = tx
+                .prepare_cached("SELECT 1 FROM accounts WHERE account_uuid = ?1 AND (email, display_name) IS (?2, ?3)")?
+                .exists(params![id.as_str(), a.email, a.display_name])?;
+            if !named {
+                super::bump_settled(tx)?;
+            }
             tx.prepare_cached(
                 "INSERT INTO accounts(account_uuid, email, display_name, org_name, org_uuid, plan, tier, seat, seen_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)

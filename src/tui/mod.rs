@@ -148,7 +148,23 @@ pub enum Msg {
     Timeline(String, Vec<ToolLine>, Option<String>, Vec<live::LifePoint>),
     /// What happened before launch, sent once.
     Past(Vec<live::PastEvent>),
-    Error(String),
+    /// A part of the worker's work failed; it stays on screen until the same part succeeds.
+    Failed(Part, String),
+    /// The part that failed last time worked again.
+    Recovered(Part),
+}
+
+/// The parts of the worker's work that fail and recover on their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    /// Opening and first reading the index: the worker ends, so it never recovers.
+    Start,
+    Refresh,
+    Live,
+    Analytics,
+    Seats,
+    Storage,
+    Compaction,
 }
 
 /// What the UI asks of the worker.

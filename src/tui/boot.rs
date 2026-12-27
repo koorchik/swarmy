@@ -63,7 +63,7 @@ fn lerp(a: Color, b: Color, k: f32) -> Color {
 
 /// Whether the boot screen is finished.
 pub fn done(app: &App) -> bool {
-    if app.error.is_some() {
+    if app.error().is_some() {
         return true;
     }
     let Some(b) = &app.boot else { return true };

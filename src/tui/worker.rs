@@ -6,13 +6,15 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use anyhow::Context;
 use chrono::Utc;
 
 use super::analytics::{self, SlowParts};
 use super::jobs::{
-    COMPACT_CATCH_UP, COMPACT_CATCH_UP_ECO, COMPACT_CHUNKS_PER_RUN, Job, Schedule, TICK_STEP,
+    COMPACT_CATCH_UP, COMPACT_CATCH_UP_ECO, COMPACT_CHUNKS_PER_RUN, COMPACT_RETRY, Job, Schedule,
+    TICK_STEP,
 };
-use super::{Msg, SystemView, Wants, debug, lock};
+use super::{Msg, Part, SystemView, Wants, debug, lock};
 use crate::app::context::Ctx;
 use crate::claude::registry::{self, LiveSession};
 use crate::core::harness::Harness;
@@ -24,6 +26,46 @@ use crate::limits;
 use crate::live;
 use crate::procs::ProcTable;
 
+/// Tells the UI which parts of the work fail, and when each works again: an error on screen is
+/// about now, not about something that was over hours ago.
+struct Health {
+    tx: Sender<Msg>,
+    failing: std::collections::BTreeSet<Part>,
+}
+
+impl Health {
+    fn new(tx: Sender<Msg>) -> Health {
+        Health {
+            tx,
+            failing: Default::default(),
+        }
+    }
+
+    /// The value of `part`'s work; a failure, or the first success after one, is sent on.
+    fn check<T>(&mut self, part: Part, r: anyhow::Result<T>) -> Option<T> {
+        match r {
+            Ok(v) => {
+                if self.failing.remove(&part) {
+                    // A closed channel ends the worker at its next snapshot.
+                    let _ = self.tx.send(Msg::Recovered(part));
+                }
+                Some(v)
+            }
+            Err(e) => {
+                self.failed(part, e);
+                None
+            }
+        }
+    }
+
+    fn failed(&mut self, part: Part, e: anyhow::Error) {
+        self.failing.insert(part);
+        let text = format!("{:#}", crate::index::typed(e));
+        crate::diag::log("worker", &format!("{part:?} failed: {text}"));
+        let _ = self.tx.send(Msg::Failed(part, text));
+    }
+}
+
 pub(super) fn worker(
     mut ctx: Ctx,
     tx: Sender<Msg>,
@@ -32,12 +74,9 @@ pub(super) fn worker(
     force_eco: bool,
 ) {
     let send = |m: Msg| tx.send(m).is_ok();
-    let mut idx = match Index::open(&ctx.dirs.index_file()) {
-        Ok(i) => i,
-        Err(e) => {
-            send(Msg::Error(format!("{e:#}")));
-            return;
-        }
+    let mut health = Health::new(tx.clone());
+    let Some(mut idx) = health.check(Part::Start, Index::open(&ctx.dirs.index_file())) else {
+        return;
     };
     idx.set_now(ctx.now);
     idx.set_known_accounts(ctx.saved_accounts());
@@ -68,7 +107,7 @@ pub(super) fn worker(
             }
         }
         Err(e) => {
-            send(Msg::Error(format!("{e:#}")));
+            health.failed(Part::Start, e);
             return;
         }
     }
@@ -129,9 +168,7 @@ pub(super) fn worker(
         if sl != sl_stamp && jobs.due(Job::StatusLine) {
             sl_stamp = sl;
             jobs.done(Job::StatusLine);
-            if let Err(e) = ctx.reload_seat_info() {
-                send(Msg::Error(format!("{e:#}")));
-            }
+            health.check(Part::Seats, ctx.reload_seat_info());
             jobs.done(Job::SeatInfo);
             seats_changed = true;
         }
@@ -143,9 +180,7 @@ pub(super) fn worker(
                 seats_changed = true;
                 login_stamp = stamp;
             }
-            if let Err(e) = ctx.reload_seat_info() {
-                send(Msg::Error(format!("{e:#}")));
-            }
+            health.check(Part::Seats, ctx.reload_seat_info());
             jobs.done(Job::SeatInfo);
         }
         marks.push(("seatinfo", Instant::now()));
@@ -205,14 +240,12 @@ pub(super) fn worker(
                 &ctx.prices,
             )
         };
-        let refreshed = res.is_ok();
-        if let Err(e) = res {
-            send(Msg::Error(format!("{e:#}")));
-        }
+        let refreshed = health.check(Part::Refresh, res).is_some();
         // Right after a full refresh: prices and accounts are settled then.
         if full_refresh && refreshed && jobs.due(Job::Compact) {
-            match compact(&ctx, &mut idx, jobs.eco) {
-                Ok(true) => jobs.again_in(
+            let ran = compact(&ctx, &mut idx, jobs.eco).context("compaction");
+            match health.check(Part::Compaction, ran) {
+                Some(true) => jobs.again_in(
                     Job::Compact,
                     if jobs.eco {
                         COMPACT_CATCH_UP_ECO
@@ -220,14 +253,9 @@ pub(super) fn worker(
                         COMPACT_CATCH_UP
                     },
                 ),
-                Ok(false) => jobs.done(Job::Compact),
-                Err(e) => {
-                    jobs.done(Job::Compact);
-                    if debug() {
-                        eprintln!("compaction failed: {e:#}");
-                    }
-                    send(Msg::Error(format!("compaction: {e:#}")));
-                }
+                Some(false) => jobs.done(Job::Compact),
+                // Not in six hours: a full disk or a busy index is usually over soon.
+                None => jobs.again_in(Job::Compact, COMPACT_RETRY),
             }
         }
         marks.push(("sessions+refresh", Instant::now()));
@@ -251,57 +279,49 @@ pub(super) fn worker(
         if dbg {
             eprintln!("refresh {:?} build {:?}", t1 - t0, t1.elapsed());
         }
-        match built {
-            Ok(snap) => {
-                // The status line's summary: when something changed (at most every 2 s), and
-                // at least every 5 s so it stays fresh.
-                if jobs.due(Job::Fleet) {
-                    let fl = fleet_of(
-                        &ctx,
-                        &snap,
-                        prev_analytics
-                            .as_ref()
-                            .map(|a| a.limits.as_slice())
-                            .unwrap_or(&[]),
-                    );
-                    let changed = Some(&fl) != fleet_last.as_ref();
-                    if changed || jobs.due(Job::FleetKeepAlive) {
-                        let mut f = fl.clone();
-                        f.written_at = Utc::now();
-                        // The status lines fall back to scanning the registries without it.
-                        if let Err(e) = crate::fleet::write(&crate::fleet::path(&ctx.dirs.data), &f)
-                        {
-                            crate::diag::log("fleet", &format!("cannot write the summary: {e}"));
-                        }
-                        fleet_last = Some(fl);
-                        jobs.done(Job::Fleet);
-                        jobs.done(Job::FleetKeepAlive);
+        if let Some(snap) = health.check(Part::Live, built) {
+            // The status line's summary: when something changed (at most every 2 s), and
+            // at least every 5 s so it stays fresh.
+            if jobs.due(Job::Fleet) {
+                let fl = fleet_of(
+                    &ctx,
+                    &snap,
+                    prev_analytics
+                        .as_ref()
+                        .map(|a| a.limits.as_slice())
+                        .unwrap_or(&[]),
+                );
+                let changed = Some(&fl) != fleet_last.as_ref();
+                if changed || jobs.due(Job::FleetKeepAlive) {
+                    let mut f = fl.clone();
+                    f.written_at = Utc::now();
+                    // The status lines fall back to scanning the registries without it.
+                    if let Err(e) = crate::fleet::write(&crate::fleet::path(&ctx.dirs.data), &f) {
+                        crate::diag::log("fleet", &format!("cannot write the summary: {e}"));
                     }
-                }
-                // Only the SYSTEM panel shows this; listing disks is not free.
-                let sysview = if want_system {
-                    system_view(&ctx, &live_sessions, sys.as_ref())
-                } else {
-                    SystemView::default()
-                };
-                if !past_sent {
-                    past_sent = true;
-                    if let Ok(p) =
-                        live::past_events(&idx, ctx.now - chrono::Duration::hours(3), 200)
-                    {
-                        let _ = send(Msg::Past(p));
-                    }
-                }
-                if !send(Msg::Snapshot(
-                    Box::new(snap),
-                    live_sessions.clone(),
-                    Box::new(sysview),
-                )) {
-                    return;
+                    fleet_last = Some(fl);
+                    jobs.done(Job::Fleet);
+                    jobs.done(Job::FleetKeepAlive);
                 }
             }
-            Err(e) => {
-                send(Msg::Error(format!("{e:#}")));
+            // Only the SYSTEM panel shows this; listing disks is not free.
+            let sysview = if want_system {
+                system_view(&ctx, &live_sessions, sys.as_ref())
+            } else {
+                SystemView::default()
+            };
+            if !past_sent {
+                past_sent = true;
+                if let Ok(p) = live::past_events(&idx, ctx.now - chrono::Duration::hours(3), 200) {
+                    let _ = send(Msg::Past(p));
+                }
+            }
+            if !send(Msg::Snapshot(
+                Box::new(snap),
+                live_sessions.clone(),
+                Box::new(sysview),
+            )) {
+                return;
             }
         }
         marks.push(("build+send", Instant::now()));
@@ -348,19 +368,14 @@ pub(super) fn worker(
                         (s.label.clone(), bytes)
                     })
                     .collect();
-                match outlook(&ctx, &idx) {
-                    Ok(o) => storage_cache = Some(o),
-                    Err(e) => {
-                        send(Msg::Error(format!("{e:#}")));
-                    }
+                if let Some(o) = health.check(Part::Storage, outlook(&ctx, &idx)) {
+                    storage_cache = Some(o);
                 }
                 jobs.done(Job::DiskSizes);
             }
             if w.refresh_analytics {
                 // A login may have just changed: re-read the seats' accounts.
-                if let Err(e) = ctx.reload_seat_info() {
-                    send(Msg::Error(format!("{e:#}")));
-                }
+                health.check(Part::Seats, ctx.reload_seat_info());
             }
             let ta = Instant::now();
             if jobs.due(Job::DaysHeat)
@@ -397,15 +412,10 @@ pub(super) fn worker(
             if dbg {
                 eprintln!("analytics {:?}", ta.elapsed());
             }
-            match res {
-                Ok(a) => {
-                    prev_analytics = Some(a.clone());
-                    if !send(Msg::Analytics(Box::new(a))) {
-                        return;
-                    }
-                }
-                Err(e) => {
-                    send(Msg::Error(format!("{e:#}")));
+            if let Some(a) = health.check(Part::Analytics, res) {
+                prev_analytics = Some(a.clone());
+                if !send(Msg::Analytics(Box::new(a))) {
+                    return;
                 }
             }
             jobs.done(Job::Analytics);
@@ -752,5 +762,46 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert_eq!(tick(), first);
         assert_eq!(first.week_used, Some(70.0));
+    }
+
+    /// A disk that was full for a moment left its error on screen until the dashboard was
+    /// closed: it goes away once the work that failed works again, and only then.
+    #[test]
+    fn an_error_leaves_the_screen_when_its_work_succeeds_again() {
+        let full = || -> anyhow::Result<()> { Err(crate::index::scenarios::disk_full()) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut health = Health::new(tx);
+        let mut app = crate::tui::app::App::new(
+            crate::tui::theme::Theme::named(Default::default()),
+            false,
+            true,
+            Vec::new(),
+            std::path::PathBuf::new(),
+        );
+        let deliver = |app: &mut crate::tui::app::App| {
+            let n = rx.try_iter().map(|m| app.on_msg(m)).count();
+            (n, app.error().map(str::to_string))
+        };
+        assert!(health.check(Part::Analytics, full()).is_none());
+        let (_, shown) = deliver(&mut app);
+        assert!(
+            shown
+                .as_deref()
+                .is_some_and(|e| e.starts_with("no space left on the disk")),
+            "{shown:?}"
+        );
+        // The same failure again is one line in the log, not one per pass.
+        assert!(health.check(Part::Analytics, full()).is_none());
+        deliver(&mut app);
+        assert_eq!(app.events.len(), 1);
+        // Other work succeeding says nothing about the analytics.
+        health.check(Part::Refresh, Ok(()));
+        assert!(deliver(&mut app).1.is_some());
+        assert!(health.check(Part::Analytics, Ok(())).is_some());
+        assert_eq!(deliver(&mut app), (1, None));
+        // Nothing is sent while all is well.
+        health.check(Part::Analytics, Ok(()));
+        assert_eq!(deliver(&mut app), (0, None));
+        assert_eq!(app.events.len(), 1, "the log keeps the trace");
     }
 }

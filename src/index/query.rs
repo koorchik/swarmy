@@ -323,20 +323,21 @@ impl Index {
         if !dim.settles() {
             return read(&self.conn, span);
         }
-        let parts = self.settled_read(&format!("spend_by|{dim:?}|{f:?}"), span, read)?;
-        Ok(settled::merge_rows(parts))
+        let what = format!("spend_by|{dim:?}|{f:?}");
+        self.settled_read(&what, span, read, settled::merge_rows)
     }
 
     /// Sums per UTC quarter hour; local-time grouping happens in Rust (`time_key`), which is far
     /// cheaper than SQLite's `localtime` on every row and exact in every zone.
     pub(super) fn buckets(&self, span: Span, f: &Filter) -> anyhow::Result<Vec<BucketRow>> {
-        let parts = {
-            let now = self.now();
-            self.settled_read(&format!("buckets|{f:?}"), span, |c, s| {
-                buckets_on(c, s, f, now)
-            })?
-        };
-        Ok(settled::merge_buckets(parts))
+        let now = self.now();
+        let read = |c: &Connection, s: Span| buckets_on(c, s, f, now);
+        self.settled_read(
+            &format!("buckets|{f:?}"),
+            span,
+            read,
+            settled::merge_buckets,
+        )
     }
 
     fn time_key(dim: Dim, bucket: i64) -> String {
@@ -410,29 +411,18 @@ impl Index {
         }
         let now = self.now();
         let read = |c: &Connection, s: Span| matrix_on(c, a, b, s, f, now);
-        Ok(if a.settles() && b.settles() {
-            settled::merge_cells(self.settled_read(
-                &format!("matrix|{a:?}|{b:?}|{f:?}"),
-                span,
-                read,
-            )?)
-        } else {
-            read(&self.conn, span)?
-        })
+        if !a.settles() || !b.settles() {
+            return read(&self.conn, span);
+        }
+        let what = format!("matrix|{a:?}|{b:?}|{f:?}");
+        self.settled_read(&what, span, read, settled::merge_cells)
     }
 
     pub fn total(&self, span: Span, f: &Filter) -> anyhow::Result<Row> {
         let now = self.now();
-        let parts = self.settled_read(&format!("total|{f:?}"), span, |c, s| {
-            archive::read(c, s, false, now, |c, p| total_on(c, p, f))
-        })?;
-        Ok(match parts {
-            (Some(mut a), b) => {
-                settled::add_row(&mut a, &b);
-                a
-            }
-            (None, b) => b,
-        })
+        let read =
+            |c: &Connection, s: Span| archive::read(c, s, false, now, |c, p| total_on(c, p, f));
+        self.settled_read(&format!("total|{f:?}"), span, read, settled::merge_totals)
     }
 
     /// `total` together with the price fingerprint its costs were computed with, read in one
@@ -507,10 +497,8 @@ impl Index {
         f: &Filter,
     ) -> anyhow::Result<Vec<(String, String, u64)>> {
         let now = self.now();
-        let parts = self.settled_read(&format!("subs|{f:?}"), span, |c, s| {
-            substitutions_on(c, s, f, now)
-        })?;
-        Ok(settled::merge_counts(parts))
+        let read = |c: &Connection, s: Span| substitutions_on(c, s, f, now);
+        self.settled_read(&format!("subs|{f:?}"), span, read, settled::merge_counts)
     }
 
     /// The accounts the index knows under `key`: an account id (`<acc>/<org>` or bare `<acc>`), a
@@ -604,22 +592,16 @@ impl Index {
             .ceil()
             .max(1.0) as usize;
         let now = self.now();
-        let parts = self.settled_read(&format!("series|{bucket}|{f:?}"), span, |c, s| {
-            series_on(c, s, origin, bucket, n, f, now)
-        })?;
-        // The kept part was summed for the span end of the call that read it: its length can
-        // differ from this call's (its buckets past the horizon are empty anyway). The length is
-        // this call's.
-        Ok(match parts {
-            (Some(mut a), b) => {
-                a.resize(n, 0.0);
-                for (x, y) in a.iter_mut().zip(b) {
-                    *x += y;
-                }
-                a
+        // Positions count from `origin`, so parts read for another one are other parts.
+        let what = format!("series|{bucket}|{origin}|{f:?}");
+        let read = |c: &Connection, s: Span| series_on(c, s, origin, bucket, f, now);
+        let mut out = vec![0.0; n];
+        for (i, cost) in self.settled_read(&what, span, read, settled::merge_series)? {
+            if let Some(x) = out.get_mut(i) {
+                *x += cost;
             }
-            (None, b) => b,
-        })
+        }
+        Ok(out)
     }
 }
 
@@ -761,15 +743,15 @@ pub(super) fn substitutions_on(
 }
 
 /// Spend per bucket of `bucket` ms counted from `origin`, `n` buckets.
+/// (position of a bucket of `bucket` ms counted from `origin`, cost).
 pub(super) fn series_on(
     c: &Connection,
     span: Span,
     origin: i64,
     bucket: i64,
-    n: usize,
     f: &Filter,
     now: DateTime<Utc>,
-) -> anyhow::Result<Vec<f64>> {
+) -> anyhow::Result<Vec<(usize, f64)>> {
     archive::read(c, span, false, now, |c, p| {
         let mut args = Vec::new();
         let wh = where_clause(p, f, &mut args);
@@ -778,17 +760,14 @@ pub(super) fn series_on(
             from_for(p, &[&wh])
         );
         let mut st = c.prepare(&sql)?;
-        let mut out = vec![0.0; n];
         let rows = st.query_map(params_from_iter(args), |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Option<f64>>(1)?.unwrap_or(0.0),
-            ))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
         })?;
+        let mut out = Vec::new();
         for row in rows {
-            let (i, c) = row?;
-            if (i as usize) < n && i >= 0 {
-                out[i as usize] = c;
+            let (i, cost) = row?;
+            if let Ok(i) = usize::try_from(i) {
+                out.push((i, cost));
             }
         }
         Ok(out)

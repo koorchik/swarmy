@@ -238,7 +238,7 @@ pub(super) fn modal(f: &mut Frame, app: &App, area: Rect) {
 
 pub(super) fn toast(f: &mut Frame, app: &App, area: Rect) {
     let th = &app.theme;
-    let msg = if let Some(e) = &app.error {
+    let msg = if let Some(e) = app.error() {
         Some((format!("error: {e}"), th.bad))
     } else {
         app.toast

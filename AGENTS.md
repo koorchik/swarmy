@@ -52,18 +52,27 @@ logins. Users run it in a spare terminal, mostly on laptops.
   seconds — never trigger heavy work on its mtime.
   What keeps it there (each was a regression once; keep them when changing the code around):
   - Long spans are not summed again on every pass: `index/settled.rs` cuts a span at the settled
-    horizon (a quarter hour ≥ 15 min old) and keeps the part before it per (settled generation,
-    price fingerprint); only the last quarter hours are read again. `spend_by`, `total`,
-    `matrix`, `model_substitutions`, the quarter-hour buckets, `spend_series`, `spend_since` and
-    the per-minute burn go through it (dims whose labels can change later — agent type,
-    session, agent — do not). A new recurring sum over a long span goes through it too.
+    horizon (a quarter hour ≥ 15 min old) and adds the part before it up from pieces on a fixed
+    grid (16 days, a day, 3 hours, a quarter hour), each read once per (settled generation, price
+    fingerprint) and kept; only the last quarter hours are read again. A rolling period finds
+    its pieces kept when it moves on, and no query reads more than 3 hours of requests, so SQLite
+    sorts in memory (a week in one `GROUP BY` went through a temporary file: tens of MB per
+    pass). `spend_by`, `total`, `matrix`, `model_substitutions`, the quarter-hour buckets,
+    `spend_series`, `spend_since` and the per-minute burn go through it (dims whose labels can
+    change later — agent type, session, agent — do not). A new recurring sum over a long span
+    goes through it too. Kept pieces live as long as the process: whatever changes old spend or
+    a label it is grouped by (a seat's or an account's name, a project) must `bump_settled`.
   - Per-agent reads in `live::build` are kept in `live::Reads` and read again only when
     `Index::agent_seq` moved (the index read that agent's transcript further, or another
-    process committed) and on heavy ticks; the selected agent's timeline likewise.
-  - The hot refresh looks up its few files by path (`plan`), never the whole `files` table,
-    runs no `COUNT(*)` over `requests`, and its writes use cached statements
-    (`prepare_cached`); a live session's spend is read again only when `Index::session_seq`
-    moved.
+    process committed) or old spend changed (`Index::spend_stamp`); the selected agent's timeline
+    likewise. An agent's and a session's totals read only what is new (`settled_running`): a
+    session can have over 100,000 requests.
+  - The hot refresh looks up its few files by path (`plan`), never the whole `files` table (it
+    does above `KNOWN_BY_PATH` files, so its list must stay short): a running session can have
+    over a thousand subagent transcripts, and those untouched for half an hour take turns, a
+    tenth a tick (`source::Listings`). It runs no `COUNT(*)` over `requests`, and its writes use
+    cached statements (`prepare_cached`); a live session's spend is read again only when
+    `Index::session_seq` moved. `demo --wall` has no session of that size: measure on real ones.
   - The UI keeps each panel's cells (`App::shots`, `view::draw_panel`) and pastes them until a
     message or an input arrives (`App::rev`) or the second changes; pulses and the spinner draw
     marks that are patched each frame (`kit::pulse`, `SPINNER_MARK`), so animated panels are
@@ -355,11 +364,26 @@ Releases: a `v<version>` tag matching `Cargo.toml` runs `.github/workflows/relea
 inode, no Unix modes; a rename over a file being replaced can fail for a moment —
 `fsutil::rename_over` retries) and macOS; CI runs the tests on all three.
 
-Allocator (measured 23.11.2026, x86_64 musl release, 32 cores; mimalloc was not adopted, the
-memory doubled): cold index of 2,742 transcripts (10.6 GB, 3 seats) — musl malloc 27–37 s
-wall, 32–45 CPU-s, peak RSS 270–480 MB; mimalloc 24–27 s, 33–35 CPU-s, 580–630 MB. Dashboard
-on `demo --wall` 326×81, 12 min, side by side — musl malloc 1.46 CPU-s/min, RSS 178 MB;
-mimalloc 1.32 CPU-s/min, RSS 365 MB (peak 408 MB).
+Allocator: the 64-bit musl builds use mimalloc (`src/main.rs`; `tools/dist.sh check-static` fails
+without it), every other target its system's. With musl's own a dashboard under a busy day's load
+(400+ agents of the last half hour, ~8,700 requests an hour) reached 2.4 GB in 20 hours; on that
+load about 9 MB were in use, so it looks like fragmentation (a slow leak in a rare job is not ruled
+out). With mimalloc one real day went 190 MB (2.5 h), 366 MB (20 h), back to 321 MB (30 h); the
+next run held 78 MB after 9 h of a quiet night. Measured 23.12.2026 on that load, x86_64
+release, 242×90, side by side for 10 min — musl malloc 175 MB and still growing, 8.2 CPU-s/min;
+mimalloc level at 150–175 MB, 6.6 CPU-s/min (glibc's: level at 81 MB over 5 min). `demo --wall`
+does not show it (measured 23.11.2026, 12 min: musl 178 MB, mimalloc 365 MB, 1.46 and 1.32
+CPU-s/min), so judge memory on real load over time, never on the demo alone. Cold index of 2,742
+transcripts (10.6 GB): musl 27–37 s, peak 270–480 MB; mimalloc 24–27 s, peak 580–630 MB. The 32-bit
+ARM builds keep musl's: not measured there, little memory, and ARMv6 would need libatomic.
+Two things held most of that memory (26.12.2026, 299 MB after 19.5 h, over 200 MB of it huge
+pages): mimalloc asks for transparent huge pages, where a few live bytes keep 2 MB, and rayon's
+global pool keeps a thread per core whose heap keeps its high-water mark. So `main` turns huge
+pages off for the process (`tests/memory.rs`; child processes inherit it), and transcripts are
+read by four threads that end with their batch (`index/readers.rs`): never use rayon's global
+pool in the dashboard. A cold index on 32 cores, side by side: 350–480 MB before, 55–165 MB
+after, equally fast (one thread writes, and is the slower part). In real use (27.12.2026, 28 h,
+~1,080 requests an hour): 98 MB, 157 MB at the peak.
 
 Visual changes to the dashboard: record at the sizes that matter (326×81 wall, 160×81 column,
 140×34 tabs) with `swarmy demo --record … --size WxH --keys …` and `tools/render_frames.py`,

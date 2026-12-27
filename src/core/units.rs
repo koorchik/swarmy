@@ -155,7 +155,7 @@ impl UsdPerPct {
     /// [`UsdPerPct::MIN_CALIBRATION_SPEND`]: too little to tell).
     pub fn measured(spend: Usd, points: Pct) -> Option<UsdPerPct> {
         (points.0 >= 1.0 && spend.0 >= Self::MIN_CALIBRATION_SPEND.0)
-            .then(|| UsdPerPct(spend.0 / points.0))
+            .then_some(UsdPerPct(spend.0 / points.0))
     }
 
     /// Whether it can convert at all (finite and above zero).

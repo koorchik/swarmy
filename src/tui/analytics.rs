@@ -137,14 +137,7 @@ pub fn analytics(i: Inputs) -> anyhow::Result<Analytics> {
         .map(|r| (r.key, (r.cost, r.requests)))
         .collect();
     let week_by_seat: std::collections::HashMap<String, f64> = idx
-        .spend_by(
-            Dim::Seat,
-            Span {
-                start: ctx.now - chrono::Duration::days(7),
-                end,
-            },
-            &f,
-        )?
+        .spend_by(Dim::Seat, Period::Days(7).span(ctx.now, None), &f)?
         .into_iter()
         .map(|r| (r.key, r.cost))
         .collect();

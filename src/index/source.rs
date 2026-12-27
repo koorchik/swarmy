@@ -3,9 +3,9 @@
 //! Keeps harness dispatch in one place so `index::Index` stays harness-agnostic and future
 //! harnesses (e.g. OpenCode) plug in here without growing `src/index/mod.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rusqlite::Connection;
 
@@ -15,8 +15,61 @@ use crate::claude::seats::{Seat, SeatId};
 use crate::claude::transcript;
 use crate::core::harness::Harness;
 
-/// The dirs a session's files were listed from (with their mtimes), and the files.
-pub(super) type ListedDirs = (Vec<(PathBuf, Option<SystemTime>)>, Vec<TranscriptFile>);
+/// An agent's transcript untouched for this long is quiet: its agent is done (or was given up),
+/// and only a new message to it writes more.
+const QUIET_AFTER_S: i64 = 30 * 60;
+
+/// A quiet transcript is looked at in one hot refresh of so many. A long session has over a
+/// thousand of them; a woken agent shows up this many ticks later at worst.
+const QUIET_EVERY: usize = 10;
+
+/// A running session's files, as last listed.
+struct Listed {
+    /// The dirs they were listed from, with their mtimes.
+    dirs: Vec<(PathBuf, Option<SystemTime>)>,
+    files: Vec<TranscriptFile>,
+    /// Which of `files` were quiet when last looked at.
+    quiet: Vec<bool>,
+}
+
+/// The listings of the running sessions kept between hot refreshes: a dir is listed again only
+/// when a file was added to it.
+#[derive(Default)]
+pub(super) struct Listings {
+    sessions: HashMap<(SeatId, String), Listed>,
+    /// Counts the hot refreshes: whose turn it is among the quiet files.
+    pass: usize,
+}
+
+impl Listings {
+    /// Starts a hot refresh for the `live` sessions and forgets the others.
+    pub(super) fn next_pass(&mut self, live: &[(SeatId, String)]) {
+        self.pass = self.pass.wrapping_add(1);
+        self.sessions.retain(|k, _| live.contains(k));
+    }
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+impl Listed {
+    /// The files to look at in pass `pass`, at `now` (epoch seconds): the main transcript, the
+    /// agents that wrote lately, and a share of the quiet ones.
+    fn due(&mut self, pass: usize, now: i64) -> Vec<TranscriptFile> {
+        let quiet_before =
+            SystemTime::UNIX_EPOCH + Duration::from_secs((now - QUIET_AFTER_S).max(0) as u64);
+        let mut out = Vec::new();
+        for (i, (f, quiet)) in self.files.iter().zip(&mut self.quiet).enumerate() {
+            if *quiet && !(i + pass).is_multiple_of(QUIET_EVERY) {
+                continue;
+            }
+            *quiet = f.kind != FileKind::Main && mtime(&f.path).is_some_and(|t| t < quiet_before);
+            out.push(f.clone());
+        }
+        out
+    }
+}
 
 /// Lists every transcript file belonging to `seat`, dispatching by `seat.harness`.
 pub(super) fn list_seat_files(seat: &Seat) -> Vec<TranscriptFile> {
@@ -131,11 +184,14 @@ pub(super) fn recent_files(
     Ok(out)
 }
 
-/// Lists the files of a live session, caching Claude directory listings by directory mtime.
+/// The files of a live session to look at in this hot refresh, at `now` (epoch seconds). Claude
+/// Code's directory listings are kept by directory mtime, and its quiet files take turns
+/// (`Listed::due`).
 pub(super) fn session_files(
-    cache: &mut HashMap<(SeatId, String), ListedDirs>,
+    listings: &mut Listings,
     seat: &Seat,
     sid: &str,
+    now: i64,
 ) -> Vec<TranscriptFile> {
     match seat.harness {
         Harness::Agy => {
@@ -153,12 +209,12 @@ pub(super) fn session_files(
         Harness::Claude => {}
     }
     let key = (seat.id.clone(), sid.to_string());
-    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    if let Some((dirs, cached)) = cache.get(&key)
-        && !dirs.is_empty()
-        && dirs.iter().all(|(d, t)| mtime(d) == *t)
+    let pass = listings.pass;
+    if let Some(l) = listings.sessions.get_mut(&key)
+        && !l.dirs.is_empty()
+        && l.dirs.iter().all(|(d, t)| mtime(d) == *t)
     {
-        return cached.clone();
+        return l.due(pass, now);
     }
     let list = files::list_session(seat, sid);
     // Watch the dirs that hold these files (main dir, subagents, workflow runs).
@@ -184,8 +240,25 @@ pub(super) fn session_files(
             (d, t)
         })
         .collect();
-    cache.insert(key, (stamped, list.clone()));
-    list
+    // A new agent's file lists the session again; what was quiet still is.
+    let before = listings.sessions.remove(&key);
+    let was_quiet: HashSet<&Path> = before
+        .iter()
+        .flat_map(|l| l.files.iter().zip(&l.quiet))
+        .filter_map(|(f, quiet)| quiet.then_some(f.path.as_path()))
+        .collect();
+    let quiet = list
+        .iter()
+        .map(|f| was_quiet.contains(f.path.as_path()))
+        .collect();
+    let mut listed = Listed {
+        dirs: stamped,
+        files: list,
+        quiet,
+    };
+    let due = listed.due(pass, now);
+    listings.sessions.insert(key, listed);
+    due
 }
 
 /// A woken agent answers within this long, or never: Claude Code woke 2,485 agents on the
@@ -243,4 +316,73 @@ pub(super) fn run_ended(f: &TranscriptFile, runs: &mut HashMap<PathBuf, bool>) -
             .entry(record)
             .or_insert_with_key(|r| files::run_ended(r))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::claude::project::Resolver;
+    use crate::core::pricing::PriceBook;
+    use crate::index::query::{Counted, Filter};
+    use crate::index::scenarios::{World, assistant, owner};
+
+    /// A session with 700 agents long done (real ones have over a thousand): a hot refresh
+    /// looks at its main transcript, the agents at work and a tenth of the quiet ones, and
+    /// still finds a new agent at once and a woken one within ten passes.
+    #[test]
+    fn quiet_agents_take_turns_in_the_hot_refresh() {
+        const AGENTS: usize = 700;
+        let w = World::new(&["work"]);
+        let line = |id: &str| {
+            let ts = Utc::now().to_rfc3339();
+            assistant(id, &ts, "claude-sonnet-5-5", "/w/shop", (100, 40), &[])
+        };
+        w.append("work", "s1", &[owner("acc-a"), line("main")]);
+        for i in 0..AGENTS {
+            w.write_subagent("work", "s1", &format!("a{i}"), &[line(&format!("m{i}"))]);
+        }
+        let mut idx = w.index("i.sqlite");
+        w.refresh(&mut idx, &[], &PriceBook::builtin());
+        // Two hours later nobody has written since.
+        idx.set_now(Utc::now() + chrono::Duration::hours(2));
+        let live = [(w.id("work"), "s1".to_string())];
+        let mut resolver = Resolver::new(vec![]);
+        let mut hot = |idx: &mut crate::index::Index| {
+            idx.refresh_hot(&w.seats, &live, &[], &mut resolver, &PriceBook::builtin())
+                .unwrap()
+        };
+        assert_eq!(hot(&mut idx).files_total, AGENTS + 1, "all of them once");
+        let turns: Vec<usize> = (0..QUIET_EVERY)
+            .map(|_| hot(&mut idx).files_total)
+            .collect();
+        assert!(turns.iter().all(|n| *n == AGENTS / 10 + 1), "{turns:?}");
+
+        // A new agent: listed again, and the quiet ones stay quiet.
+        w.write_subagent("work", "s1", "new", &[line("n1")]);
+        let stats = hot(&mut idx);
+        assert_eq!(stats.files_read, 1);
+        assert!(stats.files_total <= AGENTS / 10 + 3, "{stats:?}");
+
+        // An agent done long ago is woken and answers (the file grows in place).
+        let before = idx.count(Counted::Requests).unwrap();
+        let woken = w.seats[0]
+            .projects_dir()
+            .join("-w-proj/s1/subagents/agent-a123.jsonl");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(woken)
+            .unwrap();
+        std::io::Write::write_all(&mut f, format!("{}\n", line("woken")).as_bytes()).unwrap();
+        for _ in 0..QUIET_EVERY {
+            hot(&mut idx);
+        }
+        assert_eq!(idx.count(Counted::Requests).unwrap(), before + 1);
+        let all = crate::core::period::Period::All.span(idx.now(), None);
+        assert_eq!(
+            idx.total(all, &Filter::default()).unwrap().requests as usize,
+            AGENTS + 3
+        );
+    }
 }
