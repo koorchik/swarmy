@@ -3,7 +3,10 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
-## Unreleased
+## v0.2.15
+
+The dashboard left running for days: memory that stays level, far less written to disk, and CPU
+time that no longer grows with the size of your sessions.
 
 - Fixed: an error of the dashboard's background work (a disk that was full for a moment, a busy
   index) stayed on screen until swarmy was closed. It goes away once the work that failed works
@@ -11,8 +14,8 @@ release workflow takes a release's notes from its section here.
   compaction that failed is tried again in 10 minutes instead of 6 hours.
 - Changed: the static Linux builds for x86_64 and arm64 use the mimalloc allocator. With musl's
   the dashboard's memory kept growing under hundreds of agents (one reached 2.4 GB in 20 hours);
-  with mimalloc it stayed level in a 10-minute comparison on the same load, at about 20% less
-  CPU time.
+  with mimalloc, and the huge pages below off, it held 98 MB after 28 hours of real work (157 MB
+  at its peak).
 - Fixed: the last hour's spend per session read every recent request instead of that hour's.
 - Fixed: the dashboard wrote far too much to disk (about 100 GB a day on a busy machine), nearly
   all of it temporary files of SQLite's sorts. The week's spend per seat was read again every 30

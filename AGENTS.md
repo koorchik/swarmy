@@ -380,7 +380,8 @@ global pool keeps a thread per core whose heap keeps its high-water mark. So `ma
 pages off for the process (`tests/memory.rs`; child processes inherit it), and transcripts are
 read by four threads that end with their batch (`index/readers.rs`): never use rayon's global
 pool in the dashboard. A cold index on 32 cores, side by side: 350–480 MB before, 55–165 MB
-after, equally fast (one thread writes, and is the slower part).
+after, equally fast (one thread writes, and is the slower part). In real use (27.12.2026, 28 h,
+~1,080 requests an hour): 98 MB, 157 MB at the peak.
 
 Visual changes to the dashboard: record at the sizes that matter (326×81 wall, 160×81 column,
 140×34 tabs) with `swarmy demo --record … --size WxH --keys …` and `tools/render_frames.py`,
