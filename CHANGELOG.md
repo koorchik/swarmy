@@ -3,7 +3,9 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
-## Unreleased
+## v0.2.17
+
+Every list follows the keyboard, and says when it has more than it shows.
 
 - Fixed: LIMITS · SEATS did not scroll: with more seats and saved logins than the panel has lines,
   ↓ moved the selection to rows nobody saw. The selected row now stays on screen, in the login
