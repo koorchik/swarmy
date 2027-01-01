@@ -57,16 +57,21 @@ impl App {
         }
         if self.help {
             match k.code {
-                KeyCode::Tab | KeyCode::Left | KeyCode::Right => self.help_page ^= 1,
+                KeyCode::Tab | KeyCode::Left | KeyCode::Right => {
+                    self.help_page ^= 1;
+                    self.help_scroll = 0;
+                }
                 // `?` again: the legend on small screens, then close.
                 KeyCode::Char('?') if self.help_page == 0 && self.shape == Shape::Tabs => {
-                    self.help_page = 1
+                    self.help_page = 1;
+                    self.help_scroll = 0;
                 }
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
                     self.help = false;
                     self.help_page = 0;
+                    self.help_scroll = 0;
                 }
-                _ => {}
+                code => self.scroll_help(list_step(code)),
             }
             return false;
         }
@@ -213,8 +218,9 @@ impl App {
         match p {
             // Alerts, then the event log under them.
             Panel::Attention => self.attention().len() + self.events.len(),
-            // Pages of the efficiency panel.
-            Panel::Efficiency => 3,
+            Panel::Efficiency | Panel::Models | Panel::System => {
+                self.places.get(&p).copied().unwrap_or(1)
+            }
             // Days of the daily bars (0 = today).
             Panel::History => 14,
             Panel::Projects => self.analytics.projects.len(),
@@ -223,16 +229,12 @@ impl App {
         }
     }
 
+    fn scroll_help(&mut self, step: isize) {
+        self.help_scroll = moved(self.help_scroll, step, self.help_places);
+    }
+
     fn panel_key(&mut self, k: KeyEvent) {
-        let step: isize = match k.code {
-            KeyCode::Down | KeyCode::Char('j') => 1,
-            KeyCode::Up | KeyCode::Char('k') => -1,
-            KeyCode::PageDown => 10,
-            KeyCode::PageUp => -10,
-            KeyCode::Home => -100_000,
-            KeyCode::End => 100_000,
-            _ => 0,
-        };
+        let step = list_step(k.code);
         match self.focus {
             Panel::Swarm => {
                 if step != 0 {
@@ -251,7 +253,8 @@ impl App {
                 }
             }
             Panel::Projects if k.code == KeyCode::Enter => {
-                if let Some(p) = self.analytics.projects.get(self.cur(Panel::Projects)) {
+                let at = self.cur_in(Panel::Projects, self.analytics.projects.len());
+                if let Some(p) = self.analytics.projects.get(at) {
                     self.filter = Some(format!("p:{}", p.name.to_lowercase()));
                     self.toast(format!("agents of {} (Esc clears)", p.name), Tone::Info);
                     self.focus_panel(Panel::Swarm);
@@ -274,19 +277,29 @@ impl App {
             p @ (Panel::Attention
             | Panel::Projects
             | Panel::Efficiency
+            | Panel::Models
+            | Panel::System
             | Panel::Agent
             | Panel::History)
                 if step != 0 =>
             {
                 let n = self.list_len(p).max(1);
-                let v = (self.cur(p) as isize + step).clamp(0, n as isize - 1) as usize;
-                self.set_cur(p, v);
+                self.set_cur(p, moved(self.cur_in(p, n), step, n));
             }
             _ => {}
         }
     }
 
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        // The help covers the panels: the wheel scrolls it.
+        if self.help {
+            match m.kind {
+                MouseEventKind::ScrollDown => self.scroll_help(1),
+                MouseEventKind::ScrollUp => self.scroll_help(-1),
+                _ => {}
+            }
+            return;
+        }
         let hit = self
             .rects
             .iter()
@@ -303,11 +316,13 @@ impl App {
                 self.focus = p;
                 // A click on an agent row selects it (rows start two lines below the border).
                 if p == Panel::Swarm {
-                    let row = m.row.saturating_sub(r.y + 2) as usize;
-                    let keys: Vec<String> = self.visible_agents().iter().map(|a| a.key()).collect();
-                    let first = self.swarm_offset(r.height.saturating_sub(3) as usize);
-                    if let Some(k) = keys.get(first + row) {
-                        self.selected_key = Some(k.clone());
+                    let lines = self.swarm_lines(r.height.saturating_sub(3) as usize);
+                    let hit = m.row.checked_sub(r.y + 2).map(usize::from);
+                    let at = hit.and_then(|n| lines.get(n).copied().flatten());
+                    let key = at.and_then(|i| self.visible_agents().get(i).map(|a| a.key()));
+                    if let Some(k) = key.filter(|k| self.selected_key.as_ref() != Some(k)) {
+                        self.selected_key = Some(k);
+                        self.set_cur(Panel::Agent, 0);
                     }
                 }
             }
@@ -326,14 +341,35 @@ impl App {
         }
     }
 
-    /// First visible row of the agent list for a list `rows` tall (keeps the selection on screen).
-    pub fn swarm_offset(&self, rows: usize) -> usize {
+    /// The agent (index into `visible_agents`) on each line of a list `rows` tall, `None` for the
+    /// rule between two sessions; the selection is on one of them. Drawing and clicks use it.
+    pub fn swarm_lines(&self, rows: usize) -> Vec<Option<usize>> {
+        let agents = self.visible_agents();
         let sel = self.selected_index();
-        if rows == 0 || sel < rows {
-            0
-        } else {
-            sel + 1 - rows
+        let rule_before = |k: usize, from: usize| k > from && agents[k].is_main();
+        let fits = |from: usize| {
+            let to = sel.min(agents.len().saturating_sub(1));
+            let lines: usize = (from..=to)
+                .map(|k| 1 + usize::from(rule_before(k, from)))
+                .sum();
+            lines <= rows
+        };
+        let mut from = (sel + 1).saturating_sub(rows.max(1));
+        while from < sel && !fits(from) {
+            from += 1;
         }
+        let mut out = Vec::new();
+        for k in from..agents.len() {
+            if out.len() >= rows {
+                break;
+            }
+            if rule_before(k, from) {
+                out.push(None);
+            }
+            out.push(Some(k));
+        }
+        out.truncate(rows);
+        out
     }
 
     /// Take the user to the terminal or multiplexer pane of the selected agent's Claude Code.
@@ -422,6 +458,24 @@ impl App {
             f(tx, &seats)
         })
     }
+}
+
+/// How far a key moves in a list (0: not a key that moves).
+pub(in crate::tui) fn list_step(k: KeyCode) -> isize {
+    match k {
+        KeyCode::Down | KeyCode::Char('j') => 1,
+        KeyCode::Up | KeyCode::Char('k') => -1,
+        KeyCode::PageDown => 10,
+        KeyCode::PageUp => -10,
+        KeyCode::Home => -100_000,
+        KeyCode::End => 100_000,
+        _ => 0,
+    }
+}
+
+/// Row `cur` of a list of `n` moved by `step`, within the list.
+pub(in crate::tui) fn moved(cur: usize, step: isize, n: usize) -> usize {
+    cur.saturating_add_signed(step).min(n.saturating_sub(1))
 }
 
 fn period_key(p: &Period) -> &'static str {

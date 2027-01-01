@@ -110,6 +110,8 @@ pub fn limits_seats(f: &mut Frame, app: &mut App, area: Rect, detail: bool) {
     };
     let mut lines: Vec<Line> = Vec::new();
     let cur = app.cur(Panel::Limits);
+    // The line each row is on (headings and notes are lines too).
+    let mut row_lines: Vec<usize> = Vec::new();
     let focused = app.focus == Panel::Limits;
     let now = Utc::now();
     let sections = app.limits_sections();
@@ -400,6 +402,7 @@ pub fn limits_seats(f: &mut Frame, app: &mut App, area: Rect, detail: bool) {
         if sel {
             line = line.style(Style::new().bg(th.sel));
         }
+        row_lines.push(lines.len());
         lines.push(line);
         // After a harness's seats, where its logins cannot be kept here: why, instead of an
         // empty saved-logins table.
@@ -432,6 +435,20 @@ pub fn limits_seats(f: &mut Frame, app: &mut App, area: Rect, detail: bool) {
             faint(app),
         )));
     }
+    // More lines than the panel has: the selected row stays on screen, and the last row brings
+    // the notes under it.
+    let height = inner.height as usize;
+    let cur_line = row_lines.get(cur).copied().unwrap_or(0);
+    let last = if cur + 1 >= rows.len() {
+        lines.len().saturating_sub(1)
+    } else {
+        cur_line
+    };
+    let from = first_shown(last, height).min(cur_line);
+    lines.drain(..from);
+    let above = row_lines.iter().filter(|l| **l < from).count();
+    let below = row_lines.iter().filter(|l| **l >= from + height).count();
+    more(f, &th, area, above, below);
     // Below the rows: the week as a curve (left) and where it went (right), when there is room.
     let used = lines.len() as u16;
     put(f, inner, lines);

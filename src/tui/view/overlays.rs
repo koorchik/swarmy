@@ -68,7 +68,11 @@ pub(super) fn picker(f: &mut Frame, app: &App, area: Rect) {
         ),
         Style::new().fg(th.faint),
     ))];
-    for (i, item) in p.items.iter().enumerate() {
+    // The column names and the keys stay; the items between them scroll.
+    let rows = (inner.height as usize).saturating_sub(3).max(1);
+    let from = first_shown(p.sel, rows);
+    more(f, th, r, from, p.items.len().saturating_sub(from + rows));
+    for (i, item) in p.items.iter().enumerate().skip(from).take(rows) {
         let account = match &p.what {
             PickFor::Seat(_) => app.login_by_id(item).and_then(|l| l.account_uuid.clone()),
             PickFor::Login(_) => app

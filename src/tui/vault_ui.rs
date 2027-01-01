@@ -5,6 +5,7 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
+use super::app::keys::{list_step, moved};
 use super::app::{App, LimitsRow, Panel, Tone};
 use crate::claude::seats::Seat;
 use crate::core::harness::Harness;
@@ -410,14 +411,6 @@ impl App {
         if let Some(mut p) = self.vault.picker.clone() {
             match k.code {
                 KeyCode::Esc => self.vault.picker = None,
-                KeyCode::Down | KeyCode::Char('j') => {
-                    p.sel = (p.sel + 1).min(p.items.len().saturating_sub(1));
-                    self.vault.picker = Some(p);
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    p.sel = p.sel.saturating_sub(1);
-                    self.vault.picker = Some(p);
-                }
                 KeyCode::Enter => {
                     if let Some(item) = p.items.get(p.sel).cloned() {
                         match p.what {
@@ -426,12 +419,21 @@ impl App {
                         }
                     }
                 }
-                _ => {}
+                code => {
+                    p.sel = moved(p.sel, list_step(code), p.items.len());
+                    self.vault.picker = Some(p);
+                }
             }
             return true;
         }
         let rows = self.limits_rows();
-        let cur = self.cur(Panel::Limits).min(rows.len().saturating_sub(1));
+        let cur = self.cur_in(Panel::Limits, rows.len());
+        let step = list_step(k.code);
+        if step != 0 {
+            self.cursor
+                .insert(Panel::Limits, moved(cur, step, rows.len()));
+            return true;
+        }
         // Keys that read or write a seat's login, refused up front where the vault cannot.
         let row_h = self.selected_row().map(|r| self.row_harness(&r));
         let touches_login = matches!(
@@ -445,13 +447,6 @@ impl App {
             return true;
         }
         match k.code {
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.cursor
-                    .insert(Panel::Limits, (cur + 1).min(rows.len().saturating_sub(1)));
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.cursor.insert(Panel::Limits, cur.saturating_sub(1));
-            }
             KeyCode::Enter => match self.selected_row() {
                 Some(LimitsRow::Seat(seat)) => {
                     let items = self.candidates_for(&seat);

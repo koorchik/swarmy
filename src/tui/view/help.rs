@@ -4,15 +4,15 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::Clear;
 
 use super::kit::*;
 use super::overlays::{centered, dialog};
 use super::panel_keys;
 use crate::tui::app::{App, Shape};
 
-pub(super) fn help(f: &mut Frame, app: &App, area: Rect) {
-    let th = &app.theme;
+pub(super) fn help(f: &mut Frame, app: &mut App, area: Rect) {
+    let th = app.theme;
     let tabs = app.shape == Shape::Tabs;
     let mut rows: Vec<(String, String)> =
         vec![(format!("— {} —", app.focus.title()), String::new())];
@@ -121,19 +121,22 @@ pub(super) fn help(f: &mut Frame, app: &App, area: Rect) {
             }
         })
         .collect();
-    let legend = legend_lines(app);
     let wide = area.width >= 170;
+    let width = if wide {
+        area.width.saturating_sub(6).min(186)
+    } else {
+        area.width.min(104)
+    };
+    // Each column's text inside the border, long explanations on several lines.
+    let col = if wide { width / 2 - 3 } else { width - 2 } as usize;
+    let keys = wrapped(keys, col);
+    let legend = wrapped(legend_lines(app), col);
     let height = if wide {
         keys.len().max(legend.len())
     } else if app.help_page == 0 {
         keys.len()
     } else {
         legend.len()
-    };
-    let width = if wide {
-        area.width.saturating_sub(6).min(186)
-    } else {
-        104
     };
     let r = centered(area, width, height as u16 + 2);
     f.render_widget(Clear, r);
@@ -147,22 +150,61 @@ pub(super) fn help(f: &mut Frame, app: &App, area: Rect) {
     let block = dialog(app, title);
     let inner = block.inner(r);
     f.render_widget(block, r);
+    // A screen too low for it all: ↑↓ scroll, two columns together, each up to its end.
+    let rows = inner.height as usize;
+    let hidden = height.saturating_sub(rows);
+    let from = app.help_scroll.min(hidden);
+    more(f, &th, r, from, hidden - from);
+    let column = |f: &mut Frame, rect: Rect, mut lines: Vec<Line<'static>>| {
+        lines.drain(..from.min(lines.len().saturating_sub(rows)));
+        put(f, rect, lines);
+    };
     if wide {
         let c = hsplit(inner, &[50, 50]);
-        f.render_widget(Paragraph::new(keys), c[0]);
-        f.render_widget(
-            Paragraph::new(legend),
-            Rect {
-                x: c[1].x + 2,
-                width: c[1].width.saturating_sub(2),
-                ..c[1]
-            },
-        );
+        column(f, c[0], keys);
+        let right = Rect {
+            x: c[1].x + 2,
+            width: c[1].width.saturating_sub(2),
+            ..c[1]
+        };
+        column(f, right, legend);
     } else if app.help_page == 0 {
-        f.render_widget(Paragraph::new(keys), inner);
+        column(f, inner, keys);
     } else {
-        f.render_widget(Paragraph::new(legend), inner);
+        column(f, inner, legend);
     }
+    app.help_scroll = from;
+    app.help_places = hidden + 1;
+}
+
+/// Lines of a name and its explanation, the explanation wrapped under itself to `width`.
+fn wrapped(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for l in lines {
+        let (name, text) = match l.spans.as_slice() {
+            [name, text] if w(&name.content) + w(&text.content) > width => {
+                (name.clone(), text.clone())
+            }
+            [..] => {
+                out.push(l);
+                continue;
+            }
+        };
+        let lead = w(&name.content);
+        let room = width.saturating_sub(lead).max(1);
+        for (i, part) in wrap(&text.content, room, usize::MAX)
+            .into_iter()
+            .enumerate()
+        {
+            let first = if i == 0 {
+                name.clone()
+            } else {
+                Span::raw(" ".repeat(lead))
+            };
+            out.push(Line::from(vec![first, Span::styled(part, text.style)]));
+        }
+    }
+    out
 }
 
 /// What the glyphs, numbers, colours and words on the screen mean.
@@ -200,6 +242,11 @@ fn legend_lines(app: &App) -> Vec<Line<'static>> {
             "▀▀▀▀",
             th.accent,
             "HISTORY heat map: a strip per weekday, an hour per cell, brighter = more spend",
+        ),
+        row(
+            "↑ 3 · ↓ 5 more",
+            th.accent,
+            "on a panel's bottom border: rows above and below that do not fit; ↑↓ or the wheel gets there",
         ),
         head("alerts and events"),
         row("⊘", th.warn, "a weekly or 5-hour limit is close or reached"),

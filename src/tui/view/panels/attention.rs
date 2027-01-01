@@ -68,7 +68,7 @@ pub fn attention(f: &mut Frame, app: &mut App, area: Rect) {
             Style::new().fg(th.good),
         )));
     }
-    let cur = app.cur(Panel::Attention);
+    let cur = app.cur_in(Panel::Attention, items.len() + app.events.len());
     let focused = app.focus == Panel::Attention;
     let now = Utc::now();
     let tw = (inner.width as usize).saturating_sub(10);
@@ -76,11 +76,15 @@ pub fn attention(f: &mut Frame, app: &mut App, area: Rect) {
     // Alerts first; the event log takes the rest (at least a few lines when there is room).
     let room_for_items = if height >= 10 {
         height - 2 - 4
+    } else if cur >= items.len() {
+        // The cursor is in the events: a low panel makes room for them (a blank line, their
+        // heading and one event).
+        height.saturating_sub(2 + 3)
     } else {
         height.saturating_sub(2)
     };
-    let item_offset = if cur < items.len() && cur >= room_for_items {
-        cur + 1 - room_for_items
+    let item_offset = if cur < items.len() {
+        first_shown(cur, room_for_items)
     } else {
         0
     };

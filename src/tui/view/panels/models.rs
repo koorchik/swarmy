@@ -24,10 +24,18 @@ pub fn models(f: &mut Frame, app: &mut App, area: Rect) {
         format!("{period} · ▲▼ vs {}", prev_label(&period))
     };
     let inner = frame(f, app, Panel::Models, area, &sub, false);
-    let app: &App = app;
+    let (lines, places, below) = model_lines(app, inner.width as usize, inner.height as usize);
+    let from = app.cur_in(Panel::Models, places);
+    app.places.insert(Panel::Models, places);
+    put(f, inner, lines);
+    more(f, &app.theme, area, from, below);
+}
+
+/// The lines of a panel `height` tall: the column names, then the rest from the line scrolled
+/// to. With them how many lines it can start at, and how many are left below.
+fn model_lines(app: &App, width: usize, height: usize) -> (Vec<Line<'static>>, usize, usize) {
     let th = app.theme;
     let an = &app.analytics;
-    let width = inner.width as usize;
     let total: f64 = an.by_model.iter().map(|r| r.cost).sum::<f64>().max(1e-9);
     let show_mix = width >= 95;
     // Which harness ran each model, when there is more than one (`cc`, `agy`, `cc+agy`).
@@ -155,7 +163,7 @@ pub fn models(f: &mut Frame, app: &mut App, area: Rect) {
         }
         lines.push(Line::from(sp));
     }
-    if !an.by_model.is_empty() && (lines.len() as u16) + 2 < inner.height {
+    if !an.by_model.is_empty() {
         // One bar split by model family.
         let mut fam: std::collections::BTreeMap<Family, f64> = Default::default();
         for r in &an.by_model {
@@ -178,8 +186,10 @@ pub fn models(f: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::from(bar));
         lines.push(Line::from(legend));
     }
-    // Project × model, when tall enough.
-    if !an.project_model.is_empty() && (lines.len() as u16) + 4 < inner.height {
+    // Project × model: only the rows that can be on screen are made.
+    let rows = height.saturating_sub(1).max(1);
+    let mut total = lines.len() - 1;
+    if !an.project_model.is_empty() {
         let mut models: Vec<String> = an.by_model.iter().map(|r| r.key.clone()).collect();
         let cell = 11usize;
         models.truncate(((width.saturating_sub(30)) / (cell + 2)).max(1));
@@ -209,7 +219,9 @@ pub fn models(f: &mut Frame, app: &mut App, area: Rect) {
             ));
         }
         lines.push(Line::from(head));
-        let room = (inner.height as usize).saturating_sub(lines.len());
+        total = lines.len() - 1 + projects.len();
+        let end = app.cur_in(Panel::Models, total) + rows + 1;
+        let room = end.saturating_sub(lines.len());
         for (p, _) in projects.iter().take(room) {
             let label = if app.mask {
                 crate::ui::table::truncate(p, 10)
@@ -246,5 +258,8 @@ pub fn models(f: &mut Frame, app: &mut App, area: Rect) {
             dim(app),
         )));
     }
-    put(f, inner, lines);
+    let places = (total + 1).saturating_sub(rows).max(1);
+    let from = app.cur_in(Panel::Models, places);
+    lines.drain(1..(1 + from).min(lines.len()));
+    (lines, places, total.saturating_sub(from + rows))
 }

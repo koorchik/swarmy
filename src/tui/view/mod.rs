@@ -598,10 +598,11 @@ fn panel_keys(p: Panel) -> &'static str {
         }
         Panel::Attention => "↑↓ · Enter go there · n/N next",
         Panel::Projects => "↑↓ · Enter its agents · t period · g group",
-        Panel::Models | Panel::Burn => "t period",
+        Panel::Burn => "t period",
+        Panel::Models => "↑↓ scroll (when it does not fit) · t period",
         Panel::Efficiency => "↑↓ page (when it does not fit)",
         Panel::History => "←→ pick a day",
-        Panel::System => "",
+        Panel::System => "↑↓ scroll (when it does not fit)",
     }
 }
 
@@ -696,6 +697,9 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
     spans.push(Span::styled(g, Style::new().fg(th.faint)));
     f.render_widget(Paragraph::new(Line::from(spans)).style(th.base()), area);
 }
+
+#[cfg(test)]
+mod scroll_tests;
 
 #[cfg(test)]
 mod tests {

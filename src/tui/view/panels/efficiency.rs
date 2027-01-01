@@ -448,7 +448,8 @@ pub fn efficiency(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     let n = pages.len();
-    let page_i = app.cur(Panel::Efficiency).min(n - 1);
+    app.places.insert(Panel::Efficiency, n);
+    let page_i = app.cur_in(Panel::Efficiency, n);
     let suffix = if n > 1 {
         format!("{period} · page {}/{n} · ↑↓", page_i + 1)
     } else {
