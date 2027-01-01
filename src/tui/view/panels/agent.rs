@@ -14,27 +14,6 @@ use crate::tui::app::{App, Panel};
 use crate::tui::view::kit::*;
 use crate::ui::fmt;
 
-fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for word in text.split_whitespace() {
-        if w(&cur) + w(word) + 1 > width && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            if out.len() == max_lines {
-                return out;
-            }
-        }
-        if !cur.is_empty() {
-            cur.push(' ');
-        }
-        cur.push_str(word);
-    }
-    if !cur.is_empty() && out.len() < max_lines {
-        out.push(cur);
-    }
-    out
-}
-
 pub fn agent(f: &mut Frame, app: &mut App, area: Rect) {
     let name = app
         .selected_agent()

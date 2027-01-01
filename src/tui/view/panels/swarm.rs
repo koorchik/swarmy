@@ -145,31 +145,20 @@ pub fn swarm(f: &mut Frame, app: &mut App, area: Rect) {
     let mut lines = vec![Line::from(Span::styled(header, faint(app)))];
     let rows_h = inner.height.saturating_sub(1) as usize;
     let sel = app.selected_index();
-    // Sessions are separated by a rule; keep the selection visible with those extra lines.
-    let mut offset = app.swarm_offset(rows_h);
-    let lines_to = |from: usize, to: usize| {
-        (from..=to.min(agents.len().saturating_sub(1)))
-            .map(|k| 1 + usize::from(k > from && agents[k].is_main()))
-            .sum::<usize>()
-    };
-    while offset < sel && lines_to(offset, sel) > rows_h {
-        offset += 1;
-    }
+    let shown = app.swarm_lines(rows_h);
+    let first = shown.iter().flatten().next().copied().unwrap_or(0);
+    let last = shown.iter().flatten().next_back().copied().unwrap_or(0);
+    more(f, &th, area, first, agents.len() - 1 - last);
     let now = Utc::now();
     let rule = "─".repeat(inner.width as usize);
-    for (i, a) in agents.iter().enumerate().skip(offset) {
-        if a.is_main() && i > offset {
-            if lines.len() > rows_h {
-                break;
-            }
+    for line in shown {
+        let Some((i, a)) = line.and_then(|i| Some((i, agents.get(i)?))) else {
             lines.push(Line::from(Span::styled(
                 rule.clone(),
                 Style::new().fg(th.track),
             )));
-        }
-        if lines.len() > rows_h {
-            break;
-        }
+            continue;
+        };
         let (g, gc) = glyph(app, &a.state);
         let last_in_branch = agents
             .get(i + 1)

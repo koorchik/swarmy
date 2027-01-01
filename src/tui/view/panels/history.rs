@@ -47,6 +47,11 @@ pub fn history(f: &mut Frame, app: &mut App, area: Rect) {
     // Bars, labels and the selected day's line.
     let bars_h = inner.height.saturating_sub(heat_h + 1).max(5);
     let col = ((inner.width as usize) / 14).max(2);
+    // A panel too narrow for all 14 days shows the latest that fit, and earlier ones when one of
+    // them is picked.
+    let sel = 13 - app.cur_in(Panel::History, 14);
+    let fit_n = (inner.width as usize / col).clamp(1, 14);
+    let from = sel.min(14 - fit_n);
     let h = bars_h.saturating_sub(3) as usize;
     let max = days.iter().map(|d| d.1).fold(0.0, f64::max).max(1e-9);
     // Per day: (family, cost) from the bottom up, biggest first.
@@ -74,7 +79,6 @@ pub fn history(f: &mut Frame, app: &mut App, area: Rect) {
     for v in stacks.values_mut() {
         v.sort_by_key(|x| fams.iter().position(|f| *f == x.0).unwrap_or(9));
     }
-    let sel = 13usize.saturating_sub(app.cur(Panel::History).min(13));
     let focused = app.focus == Panel::History;
     let today_k = today.format("%Y-%m-%d").to_string();
     let weekend = |k: &str| {
@@ -85,7 +89,7 @@ pub fn history(f: &mut Frame, app: &mut App, area: Rect) {
     let mut lines = Vec::new();
     for r in (0..h).rev() {
         let mut spans = Vec::new();
-        for (i, (k, c)) in days.iter().enumerate() {
+        for (i, (k, c)) in days.iter().enumerate().skip(from).take(fit_n) {
             let level = c / max * h as f64;
             let ch = if level >= r as f64 + 1.0 {
                 '█'
@@ -123,6 +127,8 @@ pub fn history(f: &mut Frame, app: &mut App, area: Rect) {
     let labels: Vec<Span> = days
         .iter()
         .enumerate()
+        .skip(from)
+        .take(fit_n)
         .map(|(i, (k, _))| {
             let d = fit(k.get(8..10).unwrap_or(""), col);
             if i == sel && focused {

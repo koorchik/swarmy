@@ -15,7 +15,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
-mod keys;
+pub(in crate::tui) mod keys;
 mod limits;
 
 use super::alerts;
@@ -232,6 +232,9 @@ pub struct App {
     pub help: bool,
     /// Help page on small screens: 0 keys, 1 legend (both side by side on wide ones).
     pub help_page: u8,
+    /// The first line of the help shown, and how many such places its last drawing had.
+    pub help_scroll: usize,
+    pub help_places: usize,
     /// The ATTENTION item `n`/`N` went to last; the first press starts at the top.
     attn_jumped: Option<usize>,
     pub boot: Option<Boot>,
@@ -249,6 +252,9 @@ pub struct App {
     pub selected_key: Option<String>,
     /// Per-panel cursor (lists) or scroll offset (text).
     pub cursor: HashMap<Panel, usize>,
+    /// How many places the cursor of a panel has whose size decides it, as last drawn: pages
+    /// (EFFICIENCY), first lines (MODELS, SYSTEM).
+    pub places: HashMap<Panel, usize>,
     pub period: Period,
     pub group: Dim,
     pub command: Option<String>,
@@ -309,6 +315,8 @@ impl App {
             zoom: None,
             help: false,
             help_page: 0,
+            help_scroll: 0,
+            help_places: 1,
             attn_jumped: None,
             boot: Some(Boot {
                 started: Instant::now(),
@@ -328,6 +336,7 @@ impl App {
             prev_states: HashMap::new(),
             selected_key: None,
             cursor: HashMap::new(),
+            places: HashMap::new(),
             period: Period::Days(7),
             group: Dim::Project,
             command: None,
@@ -387,6 +396,11 @@ impl App {
 
     pub fn cur(&self, p: Panel) -> usize {
         self.cursor.get(&p).copied().unwrap_or(0)
+    }
+
+    /// The cursor of `p` within a list of `n`, which may have got shorter since it was moved.
+    pub fn cur_in(&self, p: Panel, n: usize) -> usize {
+        self.cur(p).min(n.saturating_sub(1))
     }
 
     fn set_cur(&mut self, p: Panel, v: usize) {

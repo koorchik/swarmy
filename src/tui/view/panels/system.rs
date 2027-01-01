@@ -18,7 +18,12 @@ pub fn system(f: &mut Frame, app: &mut App, area: Rect) {
         "Agent processes and resources",
         false,
     );
-    let app: &App = app;
+    let places = columns(f, app, area, inner);
+    app.places.insert(Panel::System, places);
+}
+
+/// Processes and resources side by side. Returns how many lines they can start at.
+fn columns(f: &mut Frame, app: &App, area: Rect, inner: Rect) -> usize {
     let th = app.theme;
     let parts = hsplit(inner, &[62, 38]);
     let (procs, res) = (parts[0], parts[1]);
@@ -65,7 +70,7 @@ pub fn system(f: &mut Frame, app: &mut App, area: Rect) {
             dim(app),
         )));
     }
-    put(f, procs, lines);
+    let proc_lines = lines;
     let s = &app.system;
     let gw = (res.width as usize).saturating_sub(20).max(6);
     let mut lines = Vec::new();
@@ -136,5 +141,15 @@ pub fn system(f: &mut Frame, app: &mut App, area: Rect) {
         ),
     };
     lines.push(Line::from(index));
-    put(f, res, lines);
+    // Both columns scroll together, each up to its end.
+    let rows = inner.height as usize;
+    let over = |l: &Vec<Line>| l.len().saturating_sub(rows);
+    let hidden = over(&proc_lines).max(over(&lines));
+    let from = app.cur_in(Panel::System, hidden + 1);
+    more(f, &th, area, from, hidden - from);
+    for (rect, mut col) in [(procs, proc_lines), (res, lines)] {
+        col.drain(..from.min(over(&col)));
+        put(f, rect, col);
+    }
+    hidden + 1
 }

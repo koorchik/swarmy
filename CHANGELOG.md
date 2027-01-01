@@ -3,6 +3,21 @@
 All notable changes to swarmy. Versions follow [Semantic Versioning](https://semver.org/); the
 release workflow takes a release's notes from its section here.
 
+## Unreleased
+
+- Fixed: LIMITS · SEATS did not scroll: with more seats and saved logins than the panel has lines,
+  ↓ moved the selection to rows nobody saw. The selected row now stays on screen, in the login
+  picker too, and `PgUp` `PgDn` `Home` `End` work in both.
+- Fixed: the same in other panels. ATTENTION in a low panel let the selection go into events it did
+  not show; ATTENTION and PROJECTS looked empty when their list got shorter than where the cursor
+  was; EFFICIENCY never showed pages after the third; HISTORY in a narrow panel cut off the latest
+  days, today among them.
+- Added: MODELS, SYSTEM and the help (`?`) scroll with `↑↓` and the wheel when they do not fit;
+  long explanations in the help wrap instead of being cut.
+- Added: a list that does not fit says so on its bottom border: `↑ 3 · ↓ 5 more`.
+- Fixed: a click in SWARM below the rule between two sessions selected another agent than the one
+  under the pointer.
+
 ## v0.2.16
 
 `J` takes you to agents in Ghostty too.

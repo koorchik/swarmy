@@ -104,16 +104,18 @@ pub fn projects(f: &mut Frame, app: &mut App, area: Rect) {
         ),
         faint(app),
     ))];
-    let cur = app.cur(Panel::Projects);
+    let cur = app.cur_in(Panel::Projects, app.analytics.projects.len());
     let focused = app.focus == Panel::Projects;
     let rows = inner.height.saturating_sub(1) as usize;
-    let offset = if cur >= rows { cur + 1 - rows } else { 0 };
+    let from = first_shown(cur, rows);
+    let below = app.analytics.projects.len().saturating_sub(from + rows);
+    more(f, &th, area, from, below);
     for (i, p) in app
         .analytics
         .projects
         .iter()
         .enumerate()
-        .skip(offset)
+        .skip(from)
         .take(rows)
     {
         let live = app

@@ -255,6 +255,57 @@ pub fn mask_name(app: &App, s: &str) -> String {
     }
 }
 
+/// The first line shown of a list drawn in `rows` lines, so that line `sel` is on screen.
+pub fn first_shown(sel: usize, rows: usize) -> usize {
+    (sel + 1).saturating_sub(rows.max(1))
+}
+
+/// What of a list does not fit, on the bottom border of `area`: ` ↑ 3 · ↓ 5 more `.
+pub fn more(f: &mut Frame, th: &Theme, area: Rect, above: usize, below: usize) {
+    let text = match (above, below) {
+        (0, 0) => return,
+        (a, 0) => format!(" ↑ {a} more "),
+        (0, b) => format!(" ↓ {b} more "),
+        (a, b) => format!(" ↑ {a} · ↓ {b} more "),
+    };
+    let width = w(&text) as u16;
+    if area.width < width + 4 || area.height == 0 {
+        return;
+    }
+    let r = Rect {
+        x: area.right() - width - 2,
+        y: area.bottom() - 1,
+        width,
+        height: 1,
+    };
+    put(
+        f,
+        r,
+        vec![Line::from(Span::styled(text, th.bold(th.accent)))],
+    );
+}
+
+pub fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if w(&cur) + w(word) + 1 > width && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            if out.len() == max_lines {
+                return out;
+            }
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() && out.len() < max_lines {
+        out.push(cur);
+    }
+    out
+}
+
 /// Renders lines into `area`, clipped.
 pub fn put(f: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
     f.render_widget(Paragraph::new(lines), area);
