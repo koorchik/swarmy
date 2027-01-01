@@ -168,11 +168,13 @@ fn the_login_picker_follows_the_selection() {
     for size in [(80, 24), (80, 12)] {
         let mut app = many_seats(&t);
         app.focus = Panel::Limits;
-        // Enter on a saved login: pick one of its harness's 20 seats.
-        for _ in 0..20 {
-            press(&mut app, KeyCode::Down);
-        }
-        press(&mut app, KeyCode::Enter);
+        // What Enter on a saved login opens: its harness's 20 seats. Opened directly, as Enter is
+        // refused on macOS (Claude Code's logins are in the Keychain there).
+        app.vault.picker = Some(crate::tui::vault_ui::Picker {
+            what: crate::tui::vault_ui::PickFor::Login("login-00".into()),
+            items: app.seats_for("login-00"),
+            sel: 0,
+        });
         for i in 0..20 {
             let name = format!("seat-{i:02}");
             let buf = show(&mut app, size);
